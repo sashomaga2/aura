@@ -1,0 +1,9 @@
+.worktrees/
+.superpowers/
+**/bin/
+**/obj/
+node_modules/
+web/dist/
+.vs/
+*.user
+.env

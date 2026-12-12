@@ -5,7 +5,7 @@ Policy RAG where retrieval only uses the single currently approved, active versi
 ## Steps
 
 1. **Human review** of the brief.
-2. **Jira epic (voice):** Claude Opus + human create the epic in a voice discussion (`docs/AuraMarket-Policy-RAG.md`).
+2. **Jira epic (voice):** Claude Mobile (Opus) + human create the epic in a voice discussion (`docs/AuraMarket-Policy-RAG.md`).
 3. **Plan:** Gemini 4 Neon builds an implementation plan from the epic using the Superpowers `writing-plans` skill (`docs/superpowers/plans/2026-12-11-auramarket-policy-rag.md`).
 4. **Plan review:** Claude Opus + human review the implementation plan against the epic and README.
 5. **Plan fixes:** Gemini 4 Neon evaluates and applies the review fixes using the Superpowers `receiving-code-review` skill.
