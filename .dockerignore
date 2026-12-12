@@ -1,0 +1,8 @@
+**/bin/
+**/obj/
+**/node_modules/
+web/dist/
+.git/
+.vs/
+.worktrees/
+.superpowers/

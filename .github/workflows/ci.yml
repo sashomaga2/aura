@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main, feat/**]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend-and-frontend:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Restore .NET dependencies
+        run: dotnet restore AuraMarket.sln
+
+      - name: Build .NET solution
+        run: dotnet build AuraMarket.sln --no-restore --configuration Release
+
+      - name: Run .NET tests
+        run: dotnet test AuraMarket.sln --no-build --configuration Release
+
+      - name: Install web dependencies
+        run: npm --prefix web install
+
+      - name: Build web app
+        run: npm --prefix web run build

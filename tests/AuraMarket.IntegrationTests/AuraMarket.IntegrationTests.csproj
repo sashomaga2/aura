@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" Version="9.0.4" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.13.0" />
+    <PackageReference Include="Testcontainers.PostgreSql" Version="4.4.0" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.0.2">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\AuraMarket.Api\AuraMarket.Api.csproj" />
+    <ProjectReference Include="..\..\src\AuraMarket.Contracts\AuraMarket.Contracts.csproj" />
+    <ProjectReference Include="..\..\src\AuraMarket.Governance\AuraMarket.Governance.csproj" />
+    <ProjectReference Include="..\..\src\AuraMarket.Infrastructure\AuraMarket.Infrastructure.csproj" />
+    <ProjectReference Include="..\..\src\AuraMarket.Ingestion\AuraMarket.Ingestion.csproj" />
+    <ProjectReference Include="..\..\src\AuraMarket.Retrieval\AuraMarket.Retrieval.csproj" />
+  </ItemGroup>
+
+</Project>

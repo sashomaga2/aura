@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="9.0.4" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="9.0.4">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\AuraMarket.Contracts\AuraMarket.Contracts.csproj" />
+    <ProjectReference Include="..\AuraMarket.Governance\AuraMarket.Governance.csproj" />
+    <ProjectReference Include="..\AuraMarket.Ingestion\AuraMarket.Ingestion.csproj" />
+    <ProjectReference Include="..\AuraMarket.Retrieval\AuraMarket.Retrieval.csproj" />
+    <ProjectReference Include="..\AuraMarket.Infrastructure\AuraMarket.Infrastructure.csproj" />
+  </ItemGroup>
+
+</Project>
