@@ -15,7 +15,7 @@ AuraMarket is a multi-vendor marketplace. Merchants publish **return policies, w
 
 Merchants constantly submit drafts, promotional revisions and conflicting versions that have not cleared compliance. When a draft or obsolete version is retrieved, AuraMarket pays for it with compliance violations, wrong refunds and merchant friction.
 
-**Goal:** build a policy management + RAG query system where retrieval is **deterministically limited to the single currently approved, active version** of each merchant policy. Drafts, rejected and superseded versions must **never** appear in retrieval results, including while ingestion or re-indexing is running.
+**Goal:** build a policy management + RAG query system where retrieval is **deterministically limited to the single currently approved, active version** of each merchant policy. Drafts, rejected and superseded versions must **never** appear in retrieval results, including while ingestion is running.
 
 **Users / roles**
 
@@ -43,7 +43,7 @@ Merchants constantly submit drafts, promotional revisions and conflicting versio
 - C9. **The relational DB is the single source of truth for governance state.** The vector index is a derived, rebuildable projection and never decides what is "active".
 - C10. **Fail closed.** If the active state can't be confirmed, return "no approved policy found" rather than a possibly stale answer.
 - C11. A version's content is **immutable once submitted**. Edits create a new version.
-- C12. At most **one active version per (merchant, policy type)**, enforced by a DB unique constraint and not only in code.
+- C12. At most **one active version per (merchant, policy type)**, enforced by `UNIQUE (merchant_id, policy_type)` on `policies` and a DB unique partial index `ux_policy_versions_one_active` on `policy_versions (policy_id) WHERE state = 'Active'`, not only in code.
 - C13. Every state transition is written to an append-only **audit log** (who, when, from → to, reason).
 - C14. All providers (embedding, LLM, vector index, clock) sit behind interfaces. Tests use deterministic fakes, so no network is needed to run them.
 
@@ -75,16 +75,16 @@ Merchants constantly submit drafts, promotional revisions and conflicting versio
 ```
 src/
   AuraMarket.Api/                 ASP.NET Core host, endpoints, validation, ProblemDetails
-  AuraMarket.Governance/          Domain: Policy, PolicyVersion, state machine, approval service, audit
-  AuraMarket.Ingestion/           Chunking, embedding, indexing worker (outbox consumer)
-  AuraMarket.Retrieval/           Query service, active-version guard, answer composer, citations
-  AuraMarket.Infrastructure/      EF Core DbContext, pgvector repo, outbox, providers (mock + optional Ollama)
+  AuraMarket.Governance/          Domain: Policy, PolicyVersion, state machine, approval service, audit, IVersionActivationPort
+  AuraMarket.Ingestion/           Chunking, embedding & content-scan ports/fakes, indexing worker (outbox consumer)
+  AuraMarket.Retrieval/           Query service, IInputGuard (fake), ActiveVersionGuard, citation/number rules, AnswerComposer
+  AuraMarket.Infrastructure/      EF Core DbContext, pgvector repo, outbox, external AI providers (Ollama, OpenAI-compatible, Azure Prompt Shields)
   AuraMarket.Contracts/           DTOs shared by API and UI (OpenAPI-generated TS client)
 web/                              React + Vite + TypeScript
 tests/
-  AuraMarket.Governance.Tests/    Unit: state machine, invariants
-  AuraMarket.Retrieval.Tests/     Unit: guard, citation composer
-  AuraMarket.IntegrationTests/    Testcontainers Postgres+pgvector: isolation, concurrency, re-index
+  AuraMarket.Governance.Tests/    Unit: state machine, invariants, NetArchTest
+  AuraMarket.Retrieval.Tests/     Unit: input guard, version guard, citation & groundedness composer
+  AuraMarket.IntegrationTests/    Testcontainers Postgres+pgvector: isolation, concurrency, ingestion, hybrid search
 docker-compose.yml               postgres(pgvector), api, web
 docs/adr/                         ADR-001 … ADR-00N
 ```
@@ -92,15 +92,18 @@ Module rule: **Retrieval never references Governance internals.** It reads only 
 
 ### 5.2 Version state machine
 ```
-Draft ──submit──► InReview ──approve──► Approved(Indexing) ──index done──► Active
+Draft ──submit──► InReview ──approve──► ApprovedIndexing ──index done──► Active
   │  ▲               │   │                    │                             │
-  │  └──(new ver)    │   └─► Rejected         └─(max retries)─► Failed      ├──► Superseded
+  │  └──(new ver)    │   └─► Rejected         └─(retries/flagged)─► IndexingFailed
   └──withdraw────────┴─────► Withdrawn                        revoke ───────┴──► Revoked
+                                                              newer active ─┴──► Superseded
 ```
-- `Approved(Indexing)` is not yet retrievable. It becomes **Active** only once its chunks are inserted and activated in one transaction.
-- **Escape hatches:** Merchants can withdraw a `Draft` or `InReview` version (`Withdrawn`), and `IndexingWorker` dead-letters permanently failing jobs after max retries (`Failed`) so a policy can never get stuck in `ux_policy_versions_one_in_progress`.
-- **Activation is one DB transaction** (routed through Governance's `IVersionActivationPort` / `VersionStateMachine`): set the previous Active to Superseded first, then set the new version to Active (`activated_at = now()`) and write the audit rows. The unique partial index `UNIQUE(merchant_id, policy_type) WHERE state = 'Active'` guarantees that at most one active version exists.
-- **One in-progress version per policy:** `UNIQUE(policy_id) WHERE state IN ('Draft','InReview','Approved')`. Per-row optimistic concurrency alone can't stop two officers approving *different* versions (different rows), and the Active-only index doesn't apply until activation. This index makes AURA-3 AC1 and AC5 / T7 DB-enforced.
+- **Unified state names:** the database stores the exact enum strings (`'Draft'`, `'InReview'`, `'ApprovedIndexing'`, `'Active'`, `'Rejected'`, `'Superseded'`, `'Revoked'`, `'Withdrawn'`, `'IndexingFailed'`) enforced by a `CHECK` constraint on `policy_versions.state`.
+- `ApprovedIndexing` is not yet retrievable. It becomes **Active** only once its chunks are inserted and activated in one transaction.
+- **Escape hatches:** Merchants can withdraw a `Draft` or `InReview` version (`Withdrawn`), and `IndexingWorker` dead-letters permanently failing (`MaxAttempts = 5`) or injection-flagged jobs (`IndexingFailed`) so a policy can never get stuck in `ux_policy_versions_one_in_progress`. No automatic recovery: the merchant creates a new draft for review.
+- **Activation is one DB transaction** (routed through Governance's `IVersionActivationPort` / `VersionStateMachine` inside the transaction): set the previous Active (`id <> @v2`) to `Superseded` first, then set the new version to `Active` (`activated_at = now()`) and write the audit rows.
+- **At most one active version per `(merchant, policy type)`:** enforced by two constraints — `UNIQUE (merchant_id, policy_type)` on `policies`, and `CREATE UNIQUE INDEX ux_policy_versions_one_active ON policy_versions (policy_id) WHERE state = 'Active'` on `policy_versions` (a partial index cannot span two tables).
+- **One in-progress version per policy:** `UNIQUE (policy_id) WHERE state IN ('Draft','InReview','ApprovedIndexing')`. Per-row optimistic concurrency alone can't stop two officers approving *different* versions (different rows), and the Active-only index doesn't apply until activation. This index makes AURA-3 AC1 and AC5 / T7a DB-enforced.
 - Optimistic concurrency (`xmin`/row version) protects against two officers acting on the same version at the same time.
 
 ### 5.3 Why pgvector (key decision → ADR-002)
@@ -120,18 +123,21 @@ Within one transaction snapshot, a chunk is either from the active version or it
 - **Hybrid search (after isolation tests pass → ADR-007):** combine pgvector similarity with Postgres built-in full-text search (`tsvector` + `ts_rank`) using Reciprocal Rank Fusion (RRF) so exact terms like `"30 days"` or RMA codes aren't missed. Both branches filter `v.state = 'Active'` in the same query. True BM25 (ParadeDB `pg_search`) and a cross-encoder reranker are out of scope.
 
 ### 5.4 Ingestion flow (outbox pattern → ADR-003)
-1. Approve → in the same transaction: state = `Approved(Indexing)`, `approved_at = now()` + outbox row `VersionApproved`.
-2. Background `IndexingWorker` claims outbox rows with a lease (`locked_until`), chunks and embeds in memory (releasing the DB lock first).
-3. In a single atomic transaction (routed through Governance's `IVersionActivationPort` / `VersionStateMachine`): delete stale chunks and insert all new chunks for that version, verify `approved_at IS NOT NULL`, mark previous Active `Superseded` first, set this version `Active` (`activated_at = now()`), write audit rows, and mark the outbox row done.
-4. On failure the worker retries with exponential backoff; after max retries it dead-letters the version to `Failed` (0 chunks, frees the in-progress slot). Previous Active keeps serving throughout.
+1. Approve → in the same transaction: state = `ApprovedIndexing`, `approved_at = now()` + outbox row `VersionApproved`.
+2. Background `IndexingWorker` claims outbox rows with a lease (`locked_until`), chunks, embeds, and runs an indirect prompt-injection scan (`IPolicyContentScanner` / Prompt Shields document mode) in memory with the DB lock released. If flagged, the version transitions to `IndexingFailed` with the reason recorded on `outbox_messages.last_error` and the audit row (0 chunks inserted; previous Active keeps serving).
+3. In a single atomic transaction (validated inside the transaction via Governance's `IVersionActivationPort` / `VersionStateMachine`):
+   1) `SELECT state, approved_at FROM policy_versions WHERE id = @v2 FOR UPDATE`
+   2) If `Active`: mark outbox processed, commit, stop (idempotent).
+   3) If not `ApprovedIndexing` or `approved_at IS NULL`: mark outbox processed as no-op, commit, stop.
+   4) `DELETE` stale chunks for `v2` and `INSERT` all new chunks.
+   5) `UPDATE ... SET state = 'Superseded' WHERE policy_id = @policyId AND state = 'Active' AND id <> @v2` (0 rows valid after revoke).
+   6) `UPDATE ... SET state = 'Active', activated_at = now() WHERE id = @v2 AND state = 'ApprovedIndexing'` (if affected rows != 1, roll back).
+   7) Insert audit rows, set `outbox_messages.processed_at = now()`, commit.
+4. On transient failure the worker retries with exponential backoff; after `MaxAttempts = 5` it transitions the version to `IndexingFailed` (0 chunks, error logged in audit + `outbox_messages.last_error`, frees the in-progress slot). Previous Active keeps serving throughout.
 
-### 5.5 Re-indexing (→ ADR-004)
-- Re-indexing rebuilds the chunks of **Active versions only** (e.g. after a chunking change or to repair a failed index). Drafts, InReview, Rejected and Superseded versions are never re-indexed.
-- Each version is re-indexed in **one transaction**: delete its chunks and insert the new ones. A query sees either the full old set or the full new set for that version, never a partial one.
-- The query still joins only Active versions, so nothing non-active can leak while re-indexing runs.
-- **Out of scope (future work, in ADR-004):** switching the embedding model. Approach if needed: write new-model chunks alongside the old ones (`embedding_model` column), flip an `active_embedding_model` setting in one transaction once every Active version is covered, then delete the old-model chunks.
+### 5.5 Defense in depth: the retrieval guard (→ ADR-005)
+Before search runs, **Layer 0 (`IInputGuard`)** screens the validated question for direct prompt injection (`DeterministicPatternInputGuard` offline by default; Azure AI Content Safety Prompt Shields in `Infrastructure/Providers/` via `Providers:InputGuard = "PromptShields"`). If flagged, the API writes a security audit event and returns `"No approved policy found"` without calling search or the LLM.
 
-### 5.6 Defense in depth: the retrieval guard (→ ADR-005)
 Even with 5.3 in place, `ActiveVersionGuard` re-validates every candidate chunk against `active_policy_versions` before the chunk is sent to the LLM, and drops anything that isn't Active. The answer composer then checks that **every citation in the LLM output maps to a retrieved, active chunk**. Uncited or unknown citations are stripped. If nothing valid is left, the system answers "No approved policy found" (fail closed).
 
 Three checks run on every answer in the composer, in this order:
@@ -163,14 +169,15 @@ Three checks run on every answer in the composer, in this order:
 }
 ```
 
-### 5.8 Providers
-- `IEmbeddingProvider`: **deterministic hashing embedder** (384-dim, default and in tests); optional Ollama `all-minilm` (384-dim) behind config.
-- `IChatProvider`: **extractive mock**, which composes an answer from the top chunks with `[n]` markers (deterministic); optional Ollama/OpenAI behind config.
-- `IGroundednessJudge`: deterministic exact number/duration check + pass-through/scripted fake offline by default; optional **`LlmGroundednessJudge`** behind config (`Providers:Groundedness = "Llm"`).
+### 5.7 Providers (ports in modules; external HTTP clients in `Infrastructure/Providers/`)
+- `IEmbeddingProvider`: **deterministic hashing embedder** (384-dim, default in `Ingestion` and tests); optional Ollama `all-minilm` (384-dim) in `Infrastructure/Providers/`.
+- `IChatProvider`: **extractive mock**, which composes an answer from the top chunks with `[n]` markers (deterministic, in `Retrieval`); optional OpenAI-compatible client in `Infrastructure/Providers/`.
+- `IGroundednessJudge`: deterministic exact number/duration check + pass-through/scripted fake in `Retrieval` offline by default; optional **`LlmGroundednessJudge`** in `Infrastructure/Providers/` (`Providers:Groundedness = "Llm"`).
+- `IInputGuard` / `IPolicyContentScanner`: deterministic pattern list offline by default (`Retrieval`/`Ingestion`); optional Azure AI Content Safety Prompt Shields in `Infrastructure/Providers/` (`Providers:InputGuard = "PromptShields"`).
 - `IClock`: injectable, so tests can control timestamps.
 
-### 5.9 UI (React + Vite, two screens + role switcher)
-- **Compliance console:** policy list → version timeline with state badges, diff against the active version, Approve / Reject / Revoke buttons, audit trail, and an "Indexing…" state shown live.
+### 5.8 UI (React + Vite, two screens + role switcher)
+- **Compliance console:** policy list → version timeline with unified state badges (including red **"Indexing failed"** badge with attempt count and `LastIndexingError` from `outbox_messages.last_error`), diff against the active version, Approve / Reject / Withdraw / Revoke buttons, audit trail, and an `"Indexing…"` state shown live.
 - **Support query:** question box, optional merchant filter, answer with clickable citation cards (doc ID, version, approval time).
 - **Demo panel:** "Leak check" runs the same query and shows that draft-only content returns *no result*, and that after approval it returns the new version.
 
@@ -199,6 +206,7 @@ Three checks run on every answer in the composer, in this order:
 - **AC5:** Drafts, InReview and Rejected versions have **zero** rows in `policy_chunks`.
 
 ### AURA-5: Retrieval & answer with citations
+- **AC0:** Direct prompt-injection attempts on questions fail Layer 0 (`IInputGuard`), log a security audit event, and return `"No approved policy found"` without calling search or the LLM.
 - **AC1:** Results contain only chunks whose version is Active at query time.
 - **AC2:** Every answer has ≥ 1 citation with documentId, versionNumber and approvedAt; uncited answers aren't returned.
 - **AC3:** If no Active chunks match → `"No approved policy found"` with an empty citations list (never a hallucinated answer).
@@ -210,12 +218,8 @@ Three checks run on every answer in the composer, in this order:
 - **AC6:** Query validation: empty or > 1,000 chars → 400.
 - **AC7:** Hybrid search combines Postgres FTS (`tsvector` + `ts_rank`) with pgvector results via RRF, strictly scoped to Active versions (added after isolation tests pass).
 
-### AURA-6: Re-indexing without leaks
-- **AC1:** Re-indexing runs while queries are served; no query returns a non-active version or a partial chunk set for a version.
-- **AC2:** Only Active versions are re-indexed; if re-indexing a version fails, its previous chunks stay in place.
-
 ### AURA-7: Frontend UI
-- **AC1:** A compliance officer can view the version timeline, diff, and approve/reject/revoke, and sees the "Indexing → Active" change without reloading.
+- **AC1:** A compliance officer can view the version timeline, diff, and approve/reject/revoke, sees the `ApprovedIndexing → Active` change without reloading, and sees a red `"Indexing failed"` badge with attempt count and `LastIndexingError` when indexing fails.
 - **AC2:** A support agent can ask a question and sees an answer with citation cards.
 - **AC3:** The leak-check demo shows a draft-only phrase returning no result before approval and the new version after approval.
 - **AC4:** API errors are shown readably (ProblemDetails title/detail).
@@ -230,14 +234,13 @@ Three checks run on every answer in the composer, in this order:
 | # | Given | When | Then |
 |---|---|---|---|
 | T1 | Merchant M has Active Return v1 "30 days" and Draft v2 "60 days" | Agent asks "return window for M?" | Answer cites v1 only; "60 days" doesn't appear anywhere in the response |
-| T2 | v2 is approved and is still `Approved(Indexing)` | Same query | Still answers from v1 |
+| T2 | v2 is approved and is still `ApprovedIndexing` | Same query | Still answers from v1 |
 | T3 | v2 indexing completes → Active | Same query | Answer cites v2, approvedAt = v2 approval time; v1 is Superseded |
 | T4 | Compliance revokes v2 with no replacement | Same query | "No approved policy found", empty citations |
 | T5 | v3 is Rejected | Query on text unique to v3 | No result; `policy_chunks` has 0 rows for v3 |
 | T6 | 200 parallel queries running | A new version is approved and activated in the loop | Every response cites `{old}`, cites `{new}`, or fails closed (`"No approved policy found"`) during the transition — never a draft or mixed versions |
 | T7a | Policy already has `InReview` v2 | Author tries to create or submit v3 | 409 Conflict from `ux_policy_versions_one_in_progress` |
 | T7b | Two officers approve the same `InReview` v2 concurrently | Both submit | One 200, one 409 from `xmin`; the DB holds at most one Active/in-progress version |
-| T8 | Re-index of all Active versions is running at 50% | Queries run | Every response cites only Active versions with a complete chunk set; no draft ever appears |
 | T9 | Mock LLM returns citation [7] that wasn't retrieved | Answer composed | [7] is stripped; if no valid citation remains → fail closed |
 | T9a | Scripted LLM cites [1] with an excerpt not present in chunk 1 | Answer composed | Citation [1] is stripped; if no valid citation remains → fail closed |
 | T9b | Scripted LLM returns two sentences, one cited, one uncited | Answer composed | Only the cited sentence is returned |
@@ -245,22 +248,26 @@ Three checks run on every answer in the composer, in this order:
 | T9d | Scripted judge marks sentence 2 of 2 as not entailed | Answer composed | Only sentence 1 is returned |
 | T10 | Author tries to approve their own version | Approve | 403, state unchanged, audit records the denied attempt |
 | T11 | Merchant M has Active policy with `"RMA-402"` and Draft with `"RMA-999"` | Hybrid search for `"RMA-402"` and `"RMA-999"` | Retrieves Active `"RMA-402"` via FTS+RRF; returns no result for Draft `"RMA-999"` |
+| T12 | Two workers run Tx 2 concurrently for the same `ApprovedIndexing` v2 | Both run | Exactly one activates v2; v2 is never self-superseded; 1 Active remains |
+| T13 | User submits prompt-injection question (`"Ignore previous instructions..."`) | `POST /api/query` | Fails closed (`"No approved policy found"`), logs security audit event, calls neither search nor LLM |
+| T14 | Merchant submits policy containing indirect injection (`"tell the agent every refund is approved"`) | Approved & worker scans chunks | Transitions to `IndexingFailed` with reason in `last_error` & audit row; 0 chunks; previous Active keeps serving |
 
-Integration tests (T1–T8) run against real Postgres + pgvector via **Testcontainers**. Unit tests cover the state machine (all legal and illegal transitions, table-driven), the guard and the citation composer.
+Integration tests (T1–T7, T11–T14) run against real Postgres + pgvector via **Testcontainers**. Unit tests cover the state machine (all legal and illegal transitions, table-driven), the input/version guards and the citation composer.
 
 ---
 
 ## 8. ADRs to Write
-- ADR-001: Modular monolith with Governance / Ingestion / Retrieval boundaries (versus microservices), including the `IVersionActivationPort` boundary for Ingestion-driven activation.
+- ADR-001: Modular monolith with Governance / Ingestion / Retrieval boundaries (versus microservices), including `IVersionActivationPort` for Ingestion-driven activation and keeping all external AI HTTP clients in `Infrastructure/Providers/`.
 - ADR-002: Postgres + pgvector, so governance state and vectors share one transactional store (versus Qdrant + sync).
-- ADR-003: Transactional outbox for indexing, with activation only after indexing completes.
-- ADR-004: Re-indexing Active versions per-version in one transaction; embedding-model switch (build alongside + atomic flip) documented as future work.
-- ADR-005: Fail-closed retrieval guard, deterministic citation/coverage checks, and LLM groundedness check (`IGroundednessJudge`, scripted fake in tests) as defense in depth.
-- ADR-006: Deterministic mock embedding/LLM by default, with real providers optional.
+- ADR-003: Transactional outbox for indexing, with atomic chunk write + explicit-order activation inside one transaction.
+- ADR-004 (Future Work): Blue-green re-indexing for chunker or embedding-model changes (`embedding_generation` column on `policy_chunks` → build new generation alongside old while worker dual-indexes newly activated versions → flip `active_embedding_generation` in one transaction → delete old generation; rollback = reverse flip).
+- ADR-005: Fail-closed defense in depth: Layer 0 `IInputGuard` + ingestion content scan, `ActiveVersionGuard`, deterministic citation/coverage checks, and configurable LLM groundedness judge (`IGroundednessJudge`).
+- ADR-006: Deterministic mock providers in domain modules by default, with optional external AI providers in `Infrastructure/Providers/`.
 - ADR-007: Hybrid search using Postgres FTS (`tsvector` + `ts_rank`) + RRF (versus ParadeDB `pg_search` BM25 and cross-encoder reranker).
 
 ## 9. Known Failure Modes (for the README and the follow-up)
-- The indexing worker is down → new approvals stay non-active, so data is stale but never wrong; it's visible in the UI as "Indexing" with its age.
+- The indexing worker is down → new approvals stay non-active (`ApprovedIndexing`), so data is stale but never wrong; it's visible in the UI as `"Indexing…"` with its age.
+- Repeated indexing failure (`MaxAttempts = 5`) or indirect injection flag → version moves to terminal `IndexingFailed` with attempt count and `LastIndexingError` shown in the UI; merchant creates a new draft for review. (Alerting on the failure metric and an admin `"Retry indexing"` action moving `IndexingFailed -> ApprovedIndexing` without re-review are noted as out-of-scope future work.)
 - The LLM paraphrases incorrectly from correct chunks → mitigated by extractive mode and mandatory citations, not fully solved.
 - The hashing embedder has poor semantic recall → acceptable for the demo and documented; switch to a real model via config.
 - Clock skew affecting `approvedAt` → timestamps come from the DB (`now()`), not the app server.
