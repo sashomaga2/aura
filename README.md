@@ -5,7 +5,11 @@ Policy RAG where retrieval only uses the single currently approved, active versi
 ## Steps
 
 1. **Human review** of the brief.
-2. **Jira epic** created by Claude Code + human through a voice discussion (`docs/AuraMarket-Policy-RAG.md`).
+2. **Jira epic:** Claude Opus + human create the epic through a voice discussion (`docs/AuraMarket-Policy-RAG.md`).
+3. **Plan:** Gemini 4 Neon builds an implementation plan from the epic using the Superpowers `writing-plans` skill (`docs/superpowers/plans/2026-12-11-auramarket-policy-rag.md`).
+4. **Plan review:** Claude Opus + human review the implementation plan against the epic and README.
+5. **Plan fixes:** Gemini 4 Neon evaluates and applies the review fixes using the Superpowers `receiving-code-review` skill.
+6. **Plan approval:** Claude Opus + human review and approve the updated plan.
 
 ## Architecture
 
@@ -25,7 +29,7 @@ Retrieval never references Governance internals. It reads only the active-versio
 1. **SQL filter:** the retrieval query only joins chunks of the Active version.
 2. **ActiveVersionGuard:** re-checks every candidate chunk against the active-versions view before it reaches the LLM, and drops anything not Active.
 3. **Citation check (deterministic, no LLM):** every citation in the answer must map to a retrieved, guarded chunk with a verbatim excerpt match; unknown citations and uncited sentences are stripped.
-4. **Groundedness check (LLM judge):** `IGroundednessJudge` verifies each cited sentence is supported by its cited chunk and numbers/durations match exactly; unsupported sentences are dropped. If none remain → "No approved policy found".
+4. **Groundedness check:** `IGroundednessJudge` enforces exact number/duration matching by default offline (pass-through fake judge) and runs the LLM entailment judge when `Providers:Groundedness = "Llm"` is configured; unsupported sentences are dropped. If none remain → "No approved policy found".
 
 ## Trade-offs
 
@@ -39,4 +43,4 @@ Retrieval never references Governance internals. It reads only the active-versio
 - **No cross-encoder reranker.** It doesn't help isolation, version transitions or citations. Left as a future improvement.
 - **Keyword search inside Postgres, not true BM25.** Hybrid search uses Postgres built-in full-text search (`tsvector` + `ts_rank`), merged with vector results via reciprocal rank fusion. It catches exact terms like "30 days" or RMA codes that vectors miss. `ts_rank` isn't exactly BM25, but it's close enough. True BM25 (ParadeDB `pg_search` extension) was skipped as unnecessary for this scope. Hybrid search is added only after the isolation tests pass.
 - **Deterministic citation check.** Every citation must map to a retrieved, guarded chunk with a verbatim excerpt match; uncited sentences are dropped.
-- **Groundedness check with LLM.** Each cited sentence must be backed by its cited chunk and numbers/durations must match exactly (behind `IGroundednessJudge`, with a scripted fake for deterministic tests).
+- **Groundedness check (configurable LLM judge).** Each cited sentence must be backed by its cited chunk and numbers/durations must match exactly (behind `IGroundednessJudge`). Offline default enforces exact number/duration matching with a deterministic fake judge; real LLM entailment runs when `Providers:Groundedness = "Llm"` is enabled in config.

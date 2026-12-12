@@ -110,17 +110,18 @@ FROM policy_chunks c
 JOIN policy_versions v ON v.id = c.version_id
 WHERE v.state = 'Active'
   AND (@merchantId IS NULL OR v.merchant_id = @merchantId)
+  AND (1 - (c.embedding <=> @queryVector)) >= @minCosineSimilarity
 ORDER BY c.embedding <=> @queryVector
 LIMIT @k;
 ```
-Within one transaction snapshot, a chunk is either from the active version or it isn't returned. There is no eventual-consistency window between the index and governance state. The alternative, a separate store like Qdrant, needs payload sync and a post-filter; that is documented as the trade-off.
+Within one transaction snapshot, a chunk is either from the active version or it isn't returned. A configurable cosine similarity floor (`Retrieval:MinCosineSimilarity`, default `0.2`) prevents unrelated Active chunks from matching queries about rejected/draft-only text. There is no eventual-consistency window between the index and governance state. The alternative, a separate store like Qdrant, needs payload sync and a post-filter; that is documented as the trade-off.
 
 - **Hybrid search (after isolation tests pass → ADR-007):** combine pgvector similarity with Postgres built-in full-text search (`tsvector` + `ts_rank`) using Reciprocal Rank Fusion (RRF) so exact terms like `"30 days"` or RMA codes aren't missed. Both branches filter `v.state = 'Active'` in the same query. True BM25 (ParadeDB `pg_search`) and a cross-encoder reranker are out of scope.
 
 ### 5.4 Ingestion flow (outbox pattern → ADR-003)
-1. Approve → in the same transaction: state = `Approved(Indexing)` + outbox row `VersionApproved`.
-2. Background `IndexingWorker` reads the outbox: chunk → embed → insert chunks (idempotent on `version_id + chunk_no`).
-3. When all chunks are in, run the activation transaction (5.2). The outbox row is marked done.
+1. Approve → in the same transaction: state = `Approved(Indexing)`, `approved_at = now()` + outbox row `VersionApproved`.
+2. Background `IndexingWorker` claims outbox rows with a lease (`locked_until`), chunks and embeds in memory, then writes all chunks in one transaction for that version.
+3. After confirming stored chunk count matches, run the activation transaction (5.2) in explicit order: mark previous Active `Superseded` first, then set this version `Active` (`activated_at = now()`, preserving `approved_at`). The outbox row is marked done.
 4. On failure the worker retries with backoff. The version stays non-retrievable, and the previous Active version keeps serving.
 
 ### 5.5 Re-indexing (→ ADR-004)
@@ -135,9 +136,9 @@ Even with 5.3 in place, `ActiveVersionGuard` re-validates every candidate chunk 
 Three checks run on every answer in the composer, in this order:
 - **Citation check (deterministic, no LLM):** each `[n]` must match a retrieved, guarded chunk, and the citation's `excerpt` must appear verbatim in that chunk's text (after whitespace normalisation). A citation that fails either test is stripped. This catches made-up quotes from a real LLM.
 - **Citation coverage:** every sentence in the answer must carry at least one valid citation. Uncited sentences are dropped. This doesn't measure whether the answer covers the whole question (noted as a limitation).
-- **Groundedness check (LLM judge, always on):** every cited sentence must be supported by the text of the chunk(s) it cites. Unsupported sentences are dropped. It sits behind `IGroundednessJudge`:
-  - `LlmGroundednessJudge`: an LLM/NLI judge asks "is this sentence entailed by these chunks?" plus a deterministic exact-match check on numbers, durations and amounts (e.g. `"30 days"`, `"$50"`). Catches a real LLM changing `"30 days"` to `"60 days"`.
-  - Tests use a scripted fake `IGroundednessJudge` (plus the deterministic number/duration check), so the suite stays deterministic.
+- **Groundedness check (always on for numbers; LLM entailment via config):** every cited sentence must be supported by the text of the chunk(s) it cites. Unsupported sentences are dropped. It sits behind `IGroundednessJudge`:
+  - `LlmGroundednessJudge` (`Providers:Groundedness = "Llm"`): an LLM/NLI judge asks "is this sentence entailed by these chunks?" plus a deterministic exact-match check on numbers, durations and amounts (e.g. `"30 days"`, `"$50"`). Catches a real LLM changing `"30 days"` to `"60 days"`.
+  - Offline default (`Providers:Groundedness = "Fake"`) and tests run the deterministic number/duration exact-match check plus a pass-through/scripted fake `IGroundednessJudge`, so no live LLM is needed to run offline.
 - If no sentence survives all three checks → "No approved policy found" (fail closed).
 
 ### 5.7 Query response contract
@@ -162,9 +163,9 @@ Three checks run on every answer in the composer, in this order:
 ```
 
 ### 5.8 Providers
-- `IEmbeddingProvider`: **deterministic hashing embedder** (default and in tests); optional Ollama `nomic-embed-text` behind config.
+- `IEmbeddingProvider`: **deterministic hashing embedder** (384-dim, default and in tests); optional Ollama `all-minilm` (384-dim) behind config.
 - `IChatProvider`: **extractive mock**, which composes an answer from the top chunks with `[n]` markers (deterministic); optional Ollama/OpenAI behind config.
-- `IGroundednessJudge`: **LLM judge** (`LlmGroundednessJudge` + exact number/duration match); scripted fake in tests.
+- `IGroundednessJudge`: deterministic exact number/duration check + pass-through/scripted fake offline by default; optional **`LlmGroundednessJudge`** behind config (`Providers:Groundedness = "Llm"`).
 - `IClock`: injectable, so tests can control timestamps.
 
 ### 5.9 UI (React + Vite, two screens + role switcher)
@@ -185,7 +186,7 @@ Three checks run on every answer in the composer, in this order:
 - **AC2:** Editing content of a non-Draft version → 409; content is immutable after submit.
 - **AC3:** Illegal transitions (e.g. Draft → Active, Rejected → Approved) → 409 with a ProblemDetails explanation.
 - **AC4:** Approver = author → 403 (four-eyes, if confirmed in Q3).
-- **AC5:** Two concurrent approvals of different versions of the same policy → exactly one succeeds; the other gets 409.
+- **AC5:** Concurrent draft creation/submission while another version is in progress → 409 (unique partial index); concurrent approvals on the same `InReview` version → one 200, one 409 (`xmin`).
 - **AC6:** Every transition creates an audit row with actor, timestamp, from/to state and optional reason.
 - **AC7:** Input validation: empty content, content > 50k chars, unknown policy type → 400 with field errors.
 
@@ -232,8 +233,9 @@ Three checks run on every answer in the composer, in this order:
 | T3 | v2 indexing completes → Active | Same query | Answer cites v2, approvedAt = v2 approval time; v1 is Superseded |
 | T4 | Compliance revokes v2 with no replacement | Same query | "No approved policy found", empty citations |
 | T5 | v3 is Rejected | Query on text unique to v3 | No result; `policy_chunks` has 0 rows for v3 |
-| T6 | 200 parallel queries running | A new version is approved and activated in the loop | Every response cites exactly one of {old, new} and never a draft; no response mixes versions of the same policy |
-| T7 | Two officers approve v2 and v3 of the same policy concurrently | Both submit | One 200, one 409; the DB holds exactly one Active version |
+| T6 | 200 parallel queries running | A new version is approved and activated in the loop | Every response cites `{old}`, cites `{new}`, or fails closed (`"No approved policy found"`) during the transition — never a draft or mixed versions |
+| T7a | Policy already has `InReview` v2 | Author tries to create or submit v3 | 409 Conflict from `ux_policy_versions_one_in_progress` |
+| T7b | Two officers approve the same `InReview` v2 concurrently | Both submit | One 200, one 409 from `xmin`; the DB holds at most one Active/in-progress version |
 | T8 | Re-index of all Active versions is running at 50% | Queries run | Every response cites only Active versions with a complete chunk set; no draft ever appears |
 | T9 | Mock LLM returns citation [7] that wasn't retrieved | Answer composed | [7] is stripped; if no valid citation remains → fail closed |
 | T9a | Scripted LLM cites [1] with an excerpt not present in chunk 1 | Answer composed | Citation [1] is stripped; if no valid citation remains → fail closed |
@@ -261,3 +263,4 @@ Integration tests (T1–T8) run against real Postgres + pgvector via **Testconta
 - The LLM paraphrases incorrectly from correct chunks → mitigated by extractive mode and mandatory citations, not fully solved.
 - The hashing embedder has poor semantic recall → acceptable for the demo and documented; switch to a real model via config.
 - Clock skew affecting `approvedAt` → timestamps come from the DB (`now()`), not the app server.
+- Simulated role/actor headers (`X-Aura-Role`, `X-Aura-Actor`) can be spoofed by callers, so server-side four-eyes enforcement only holds as far as those headers are trusted (real SSO/JWT is out of scope).
