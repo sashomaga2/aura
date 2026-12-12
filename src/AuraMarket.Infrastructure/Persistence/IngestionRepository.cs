@@ -339,9 +339,9 @@ public sealed class IngestionRepository(
                 }
             }
 
-            // 8. Append Governance audit rows and mark outbox message processed.
+            // 8. Append Governance audit rows and mark outbox message processed (clearing prior transient error).
             await InsertAuditEventsAsync(conn, npgsqlTx, auditEvents, ct);
-            await MarkOutboxProcessedInternalAsync(conn, npgsqlTx, outboxId, ct);
+            await MarkOutboxProcessedInternalAsync(conn, npgsqlTx, outboxId, clearLastError: true, ct);
 
             await tx.CommitAsync(ct);
             return ActivationOutcome.Activated;
@@ -380,6 +380,31 @@ public sealed class IngestionRepository(
 
         try
         {
+            // Canonical lock order: policy_versions (@v2) -> outbox_messages (@outboxId)
+            // matches ReplaceChunksAndActivateTransactionAsync to prevent 40P01 deadlocks.
+            Guid policyId = Guid.Empty;
+            PolicyState? versionState = null;
+
+            if (versionId != Guid.Empty)
+            {
+                await using var selectVersionCmd = new NpgsqlCommand(
+                    """
+                    SELECT policy_id, state
+                    FROM policy_versions
+                    WHERE id = @v2
+                    FOR UPDATE;
+                    """,
+                    conn,
+                    npgsqlTx);
+                selectVersionCmd.Parameters.AddWithValue("v2", versionId);
+                await using var reader = await selectVersionCmd.ExecuteReaderAsync(ct);
+                if (await reader.ReadAsync(ct))
+                {
+                    policyId = reader.GetGuid(0);
+                    versionState = Enum.Parse<PolicyState>(reader.GetString(1), ignoreCase: false);
+                }
+            }
+
             int currentAttempts;
             DateTimeOffset? processedAt;
 
@@ -456,32 +481,6 @@ public sealed class IngestionRepository(
                 await deadLetterOutboxCmd.ExecuteNonQueryAsync(ct);
             }
 
-            Guid policyId;
-            PolicyState? versionState = null;
-
-            await using (var selectVersionCmd = new NpgsqlCommand(
-                """
-                SELECT policy_id, state
-                FROM policy_versions
-                WHERE id = @v2
-                FOR UPDATE;
-                """,
-                conn,
-                npgsqlTx))
-            {
-                selectVersionCmd.Parameters.AddWithValue("v2", versionId);
-                await using var reader = await selectVersionCmd.ExecuteReaderAsync(ct);
-                if (await reader.ReadAsync(ct))
-                {
-                    policyId = reader.GetGuid(0);
-                    versionState = Enum.Parse<PolicyState>(reader.GetString(1), ignoreCase: false);
-                }
-                else
-                {
-                    policyId = Guid.Empty;
-                }
-            }
-
             if (versionState == PolicyState.ApprovedIndexing)
             {
                 var audit = _activationPort.TransitionToIndexingFailed(
@@ -534,6 +533,14 @@ public sealed class IngestionRepository(
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
         Guid outboxId,
+        CancellationToken ct) =>
+        await MarkOutboxProcessedInternalAsync(conn, tx, outboxId, clearLastError: false, ct);
+
+    private static async Task MarkOutboxProcessedInternalAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        Guid outboxId,
+        bool clearLastError,
         CancellationToken ct)
     {
         if (outboxId == Guid.Empty)
@@ -541,15 +548,22 @@ public sealed class IngestionRepository(
             return;
         }
 
-        await using var cmd = new NpgsqlCommand(
-            """
-            UPDATE outbox_messages
-            SET processed_at = COALESCE(processed_at, now()),
-                locked_until = NULL
-            WHERE id = @outboxId;
-            """,
-            conn,
-            tx);
+        var sql = clearLastError
+            ? """
+              UPDATE outbox_messages
+              SET processed_at = COALESCE(processed_at, now()),
+                  locked_until = NULL,
+                  last_error = NULL
+              WHERE id = @outboxId;
+              """
+            : """
+              UPDATE outbox_messages
+              SET processed_at = COALESCE(processed_at, now()),
+                  locked_until = NULL
+              WHERE id = @outboxId;
+              """;
+
+        await using var cmd = new NpgsqlCommand(sql, conn, tx);
         cmd.Parameters.AddWithValue("outboxId", outboxId);
         await cmd.ExecuteNonQueryAsync(ct);
     }

@@ -736,13 +736,33 @@ public sealed class IngestionWorkerTests : IClassFixture<PostgresFixture>
         // Immediate second cycle respects next_attempt_at and skips the backed-off outbox row
         Assert.Equal(0, await failingWorker.ProcessOneCycleAsync());
 
-        using var scope = _fixture.ScopeFactory.CreateScope();
-        var db = scope.ServiceProvider.GetRequiredService<AuraMarketDbContext>();
-        var outbox = await db.OutboxMessages.AsNoTracking().SingleAsync(m => m.VersionId == v1.Id);
-        Assert.Equal(1, outbox.Attempts);
-        Assert.Null(outbox.ProcessedAt);
-        Assert.Null(outbox.LockedUntil);
-        Assert.True(outbox.NextAttemptAt > outbox.CreatedAt);
+        Guid outboxId;
+        using (var scope = _fixture.ScopeFactory.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AuraMarketDbContext>();
+            var outbox = await db.OutboxMessages.AsNoTracking().SingleAsync(m => m.VersionId == v1.Id);
+            Assert.Equal(1, outbox.Attempts);
+            Assert.Null(outbox.ProcessedAt);
+            Assert.Null(outbox.LockedUntil);
+            Assert.True(outbox.NextAttemptAt > outbox.CreatedAt);
+            outboxId = outbox.Id;
+
+            // Advance eligibility via DB now() and drain with healthy worker so no pending outbox row leaks to other tests
+            await db.Database.ExecuteSqlInterpolatedAsync(
+                $"UPDATE outbox_messages SET next_attempt_at = now() - interval '1 second' WHERE id = {outboxId};");
+        }
+
+        Assert.Equal(1, await RunWorkerCycleAsync());
+
+        using (var scope = _fixture.ScopeFactory.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AuraMarketDbContext>();
+            var dbV1 = await db.PolicyVersions.AsNoTracking().SingleAsync(v => v.Id == v1.Id);
+            var outbox = await db.OutboxMessages.AsNoTracking().SingleAsync(m => m.VersionId == v1.Id);
+            Assert.Equal(PolicyState.Active, dbV1.State);
+            Assert.NotNull(outbox.ProcessedAt);
+            Assert.Null(outbox.LastError);
+        }
     }
 
     [Fact]
