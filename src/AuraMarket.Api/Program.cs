@@ -1,3 +1,6 @@
+using System.Text.Json.Serialization;
+using AuraMarket.Api.Endpoints;
+using AuraMarket.Api.Middleware;
 using AuraMarket.Infrastructure;
 using AuraMarket.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
@@ -5,10 +8,21 @@ using Microsoft.EntityFrameworkCore;
 var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddProblemDetails();
+builder.Services.ConfigureHttpJsonOptions(options =>
+{
+    options.SerializerOptions.Converters.Add(new JsonStringEnumConverter());
+});
+builder.Services.Configure<RouteHandlerOptions>(options =>
+{
+    options.ThrowOnBadRequest = true;
+});
 builder.Services.AddOpenApi();
 builder.Services.AddAuraMarketInfrastructure(builder.Configuration);
 
 var app = builder.Build();
+
+app.UseMiddleware<ExceptionMappingMiddleware>();
+app.UseMiddleware<ActorContextMiddleware>();
 
 if (app.Environment.IsDevelopment())
 {
@@ -35,6 +49,8 @@ app.MapGet("/health", async (AuraMarketDbContext db, CancellationToken ct) =>
     await db.Database.ExecuteSqlRawAsync("SELECT 1;", ct);
     return Results.Ok(new { status = "ok", database = "connected" });
 });
+
+app.MapGovernanceEndpoints();
 
 app.Run();
 

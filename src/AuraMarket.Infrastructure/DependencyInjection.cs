@@ -1,4 +1,5 @@
 using AuraMarket.Governance.Abstractions;
+using AuraMarket.Governance.Services;
 using AuraMarket.Infrastructure.Persistence;
 using AuraMarket.Infrastructure.Time;
 using Microsoft.EntityFrameworkCore;
@@ -26,6 +27,11 @@ public static class DependencyInjection
         });
 
         services.AddSingleton<IClock, SystemClock>();
+        services.AddScoped<GovernanceRepository>();
+        services.AddScoped<IGovernanceRepository>(sp => sp.GetRequiredService<GovernanceRepository>());
+        services.AddScoped<PolicyGovernanceService>();
+        services.AddSingleton<PolicyDiffService>();
+        services.AddSingleton<IVersionActivationPort, VersionActivationPort>();
 
         return services;
     }
