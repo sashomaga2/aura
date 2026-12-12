@@ -88,17 +88,18 @@ tests/
 docker-compose.yml               postgres(pgvector), api, web
 docs/adr/                         ADR-001 … ADR-00N
 ```
-Module rule: **Retrieval never references Governance internals.** It reads one read-only view, `active_policy_versions`, through its own repository. This is enforced with an architecture test (NetArchTest).
+Module rule: **Retrieval never references Governance internals.** It reads only `policy_chunks` joined to the read-only `active_policy_versions` view (never `policy_versions` directly). This is enforced with an architecture test (NetArchTest).
 
 ### 5.2 Version state machine
 ```
 Draft ──submit──► InReview ──approve──► Approved(Indexing) ──index done──► Active
-  ▲                  │                                                      │
-  └──(new version)   └──reject──► Rejected                 newer activated ─┤──► Superseded
-                                                             revoke ────────┴──► Revoked
+  │  ▲               │   │                    │                             │
+  │  └──(new ver)    │   └─► Rejected         └─(max retries)─► Failed      ├──► Superseded
+  └──withdraw────────┴─────► Withdrawn                        revoke ───────┴──► Revoked
 ```
-- `Approved(Indexing)` is not yet retrievable. It becomes **Active** only once its chunks are fully indexed.
-- **Activation is one DB transaction**: set the new version to Active, set the previous Active to Superseded and write the audit row. The unique partial index `UNIQUE(merchant_id, policy_type) WHERE state = 'Active'` guarantees that at most one active version exists.
+- `Approved(Indexing)` is not yet retrievable. It becomes **Active** only once its chunks are inserted and activated in one transaction.
+- **Escape hatches:** Merchants can withdraw a `Draft` or `InReview` version (`Withdrawn`), and `IndexingWorker` dead-letters permanently failing jobs after max retries (`Failed`) so a policy can never get stuck in `ux_policy_versions_one_in_progress`.
+- **Activation is one DB transaction** (routed through Governance's `IVersionActivationPort` / `VersionStateMachine`): set the previous Active to Superseded first, then set the new version to Active (`activated_at = now()`) and write the audit rows. The unique partial index `UNIQUE(merchant_id, policy_type) WHERE state = 'Active'` guarantees that at most one active version exists.
 - **One in-progress version per policy:** `UNIQUE(policy_id) WHERE state IN ('Draft','InReview','Approved')`. Per-row optimistic concurrency alone can't stop two officers approving *different* versions (different rows), and the Active-only index doesn't apply until activation. This index makes AURA-3 AC1 and AC5 / T7 DB-enforced.
 - Optimistic concurrency (`xmin`/row version) protects against two officers acting on the same version at the same time.
 
@@ -120,9 +121,9 @@ Within one transaction snapshot, a chunk is either from the active version or it
 
 ### 5.4 Ingestion flow (outbox pattern → ADR-003)
 1. Approve → in the same transaction: state = `Approved(Indexing)`, `approved_at = now()` + outbox row `VersionApproved`.
-2. Background `IndexingWorker` claims outbox rows with a lease (`locked_until`), chunks and embeds in memory, then writes all chunks in one transaction for that version.
-3. After confirming stored chunk count matches, run the activation transaction (5.2) in explicit order: mark previous Active `Superseded` first, then set this version `Active` (`activated_at = now()`, preserving `approved_at`). The outbox row is marked done.
-4. On failure the worker retries with backoff. The version stays non-retrievable, and the previous Active version keeps serving.
+2. Background `IndexingWorker` claims outbox rows with a lease (`locked_until`), chunks and embeds in memory (releasing the DB lock first).
+3. In a single atomic transaction (routed through Governance's `IVersionActivationPort` / `VersionStateMachine`): delete stale chunks and insert all new chunks for that version, verify `approved_at IS NOT NULL`, mark previous Active `Superseded` first, set this version `Active` (`activated_at = now()`), write audit rows, and mark the outbox row done.
+4. On failure the worker retries with exponential backoff; after max retries it dead-letters the version to `Failed` (0 chunks, frees the in-progress slot). Previous Active keeps serving throughout.
 
 ### 5.5 Re-indexing (→ ADR-004)
 - Re-indexing rebuilds the chunks of **Active versions only** (e.g. after a chunking change or to repair a failed index). Drafts, InReview, Rejected and Superseded versions are never re-indexed.
@@ -139,7 +140,7 @@ Three checks run on every answer in the composer, in this order:
 - **Groundedness check (always on for numbers; LLM entailment via config):** every cited sentence must be supported by the text of the chunk(s) it cites. Unsupported sentences are dropped. It sits behind `IGroundednessJudge`:
   - `LlmGroundednessJudge` (`Providers:Groundedness = "Llm"`): an LLM/NLI judge asks "is this sentence entailed by these chunks?" plus a deterministic exact-match check on numbers, durations and amounts (e.g. `"30 days"`, `"$50"`). Catches a real LLM changing `"30 days"` to `"60 days"`.
   - Offline default (`Providers:Groundedness = "Fake"`) and tests run the deterministic number/duration exact-match check plus a pass-through/scripted fake `IGroundednessJudge`, so no live LLM is needed to run offline.
-- If no sentence survives all three checks → "No approved policy found" (fail closed).
+- If no sentence survives all three checks → "No approved policy found" (fail closed). Any citation no longer referenced by a surviving sentence is pruned from `citations`.
 
 ### 5.7 Query response contract
 ```json
@@ -250,7 +251,7 @@ Integration tests (T1–T8) run against real Postgres + pgvector via **Testconta
 ---
 
 ## 8. ADRs to Write
-- ADR-001: Modular monolith with Governance / Ingestion / Retrieval boundaries (versus microservices).
+- ADR-001: Modular monolith with Governance / Ingestion / Retrieval boundaries (versus microservices), including the `IVersionActivationPort` boundary for Ingestion-driven activation.
 - ADR-002: Postgres + pgvector, so governance state and vectors share one transactional store (versus Qdrant + sync).
 - ADR-003: Transactional outbox for indexing, with activation only after indexing completes.
 - ADR-004: Re-indexing Active versions per-version in one transaction; embedding-model switch (build alongside + atomic flip) documented as future work.

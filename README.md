@@ -10,6 +10,10 @@ Policy RAG where retrieval only uses the single currently approved, active versi
 4. **Plan review:** Claude Opus + human review the implementation plan against the epic and README.
 5. **Plan fixes:** Gemini 4 Neon evaluates and applies the review fixes using the Superpowers `receiving-code-review` skill.
 6. **Plan approval:** Claude Opus + human review and approve the updated plan.
+7. **Flow diagrams:** Gemini 4 Neon creates detailed architecture and flow diagrams (`docs/diagrams.md`).
+8. **Diagram review:** Claude Opus + human review the diagrams against the plan and epic.
+9. **Diagram fixes:** Gemini 4 Neon evaluates and applies the review fixes across diagrams, plan, epic, and README using the Superpowers `receiving-code-review` skill.
+10. **Diagram approval:** Claude Opus + human review and approve the updated diagrams.
 
 ## Architecture
 
@@ -22,7 +26,9 @@ Modular monolith with separate projects:
 - **Infrastructure**: EF Core, Postgres + pgvector, outbox, providers.
 - **Contracts**: DTOs shared by API and UI.
 
-Retrieval never references Governance internals. It reads only the active-versions view, and an architecture test enforces this.
+Retrieval never references Governance internals. It reads only `policy_chunks` joined to the active-versions view (never `policy_versions`), and an architecture test enforces this.
+
+See [docs/diagrams.md](docs/diagrams.md) for Mermaid diagrams covering architecture boundaries, the version state machine, outbox ingestion, hybrid retrieval + 4-layer guard, and atomic re-indexing.
 
 ## Isolation guard (defense in depth)
 

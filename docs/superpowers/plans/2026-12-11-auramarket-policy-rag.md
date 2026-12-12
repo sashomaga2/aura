@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - **C1 / Runtime:** C# on **.NET 9 (`net9.0`)** (runs via local .NET 9 SDK or `mcr.microsoft.com/dotnet/sdk:9.0` container).
-- **C2 / Module boundary:** `AuraMarket.Retrieval` MUST NEVER reference `AuraMarket.Governance` (enforced by `NetArchTest`). Retrieval reads only the read-only `active_policy_versions` view.
+- **C2 / Module boundary:** `AuraMarket.Retrieval` MUST NEVER reference `AuraMarket.Governance` (enforced by `NetArchTest`). Retrieval reads only `policy_chunks JOIN active_policy_versions` (never `policy_versions`). `AuraMarket.Ingestion` routes activation and indexing-failure state transitions through `AuraMarket.Governance`'s `IVersionActivationPort` / `VersionStateMachine` inside the shared DB transaction (documented in `ADR-001`).
 - **C3 / Store & providers:** Single PostgreSQL 16 + pgvector instance (Docker Compose locally, Testcontainers in integration tests). All providers (`IEmbeddingProvider`, `IChatProvider`, `IGroundednessJudge`, `IClock`) sit behind interfaces; default config runs offline with deterministic fakes/mocks (`DeterministicHashEmbeddingProvider`, `ExtractiveMockChatProvider`, deterministic `NumberDurationVerifier` + pass-through entailment fake for `IGroundednessJudge`). Real providers (Ollama `all-minilm` 384-dim embeddings, OpenAI-compatible chat, `Providers:Groundedness = "Llm"`) are enabled via config.
 - **Embedding dimensions & relevance floor:** `Embedding:Dimensions` defaults to `384` (matching `vector(384)`, `DeterministicHashEmbeddingProvider`, and Ollama `all-minilm`); providers validate vector length before DB insert. `Retrieval:MinCosineSimilarity` defaults to `0.2` in the vector query/CTE so unrelated Active chunks are never returned (required for T5, T11, RF3).
 - **Worker test control & test isolation:** `Worker:Enabled` defaults to `true`, set to `false` in `PostgresFixture` so integration tests drive `IndexingWorker.ProcessOneCycleAsync` deterministically. Every integration test generates a unique per-test `merchantId` so parallel xUnit classes never collide on shared seeded rows.
@@ -26,7 +26,8 @@
   - No effective-from future date; activation happens after approval + indexing (Q2 default).
   - Four-eyes rule enforced server-side: `approver != author` → `403 Forbidden` + audit log row (Q3 default, T10).
   - Revoking an Active version without replacement is allowed; queries then return `"No approved policy found"` (Q4 default, T4).
-  - Drafts, InReview, and Rejected versions are NEVER embedded (`0` rows in `policy_chunks`) (Q5 default, AURA-4 AC5).
+  - Drafts, InReview, Withdrawn, Rejected, and IndexingFailed versions are NEVER embedded (`0` rows in `policy_chunks`) (Q5 default, AURA-4 AC5).
+  - Policies can never get stuck in `ux_policy_versions_one_in_progress`: merchants can withdraw a `Draft`/`InReview` version (`Withdrawn`), and `IndexingWorker` dead-letters permanently failing jobs after `MaxAttempts = 5` (`IndexingFailed`). Both free the slot.
   - Merchant filter on queries is optional; citations always include `merchantId` (Q6 default).
   - Content is immutable after submit (non-Draft edit → `409 Conflict`).
   - Content validation: non-empty, `<= 50_000` chars; query validation: non-empty, `<= 1_000` chars → `400 Bad Request` with `ProblemDetails` field errors.
@@ -67,8 +68,9 @@ src/
     Entities/PolicyAuditEvent.cs          # Append-only audit row
     StateMachine/VersionStateMachine.cs   # Pure transition validator & transition rules
     Abstractions/IGovernanceRepository.cs # Persistence + outbox enqueue contract
+    Abstractions/IVersionActivationPort.cs# State-machine-validated activation & failure transitions for Ingestion
     Abstractions/IClock.cs                # Injectable clock for deterministic tests
-    Services/PolicyGovernanceService.cs   # Create/edit/submit/approve/reject/revoke + four-eyes + validation
+    Services/PolicyGovernanceService.cs   # Create/edit/withdraw/submit/approve/reject/revoke + four-eyes + validation
     Services/PolicyDiffService.cs         # Line-based diff against Active version
   AuraMarket.Ingestion/
     AuraMarket.Ingestion.csproj
@@ -170,7 +172,7 @@ docs/adr/
 **Interfaces:**
 - Produces:
   - `PolicyType { Return, Warranty, Fulfillment }`
-  - `PolicyState { Draft, InReview, ApprovedIndexing, Active, Rejected, Superseded, Revoked }` (DB string values: `'Draft'`, `'InReview'`, `'Approved'`, `'Active'`, `'Rejected'`, `'Superseded'`, `'Revoked'`)
+  - `PolicyState { Draft, InReview, ApprovedIndexing, Active, Rejected, Superseded, Revoked, Withdrawn, IndexingFailed }` (DB string values: `'Draft'`, `'InReview'`, `'Approved'`, `'Active'`, `'Rejected'`, `'Superseded'`, `'Revoked'`, `'Withdrawn'`, `'Failed'`)
   - `ActorRole { Merchant, ComplianceOfficer, SupportAgent }`
   - `ProblemDetailsConstants.NoApprovedPolicyAnswer = "No approved policy found"`
   - `PolicyQueryRequest(string Question, string? MerchantId)`
@@ -248,6 +250,7 @@ docs/adr/
     - `CreatePolicyAsync(string merchantId, PolicyType type, string content, string actor, CancellationToken ct) -> Task<PolicyVersion>`
     - `CreateDraftVersionAsync(Guid policyId, string content, string actor, CancellationToken ct) -> Task<PolicyVersion>`
     - `UpdateDraftContentAsync(Guid versionId, string content, string actor, CancellationToken ct) -> Task<PolicyVersion>`
+    - `WithdrawAsync(Guid versionId, string actor, string? reason, CancellationToken ct) -> Task<PolicyVersion>` (`Draft` or `InReview` -> `Withdrawn`, frees `ux_policy_versions_one_in_progress`)
     - `SubmitForReviewAsync(Guid versionId, string actor, string? reason, CancellationToken ct) -> Task<PolicyVersion>`
     - `ApproveAsync(Guid versionId, string actor, string? reason, CancellationToken ct) -> Task<PolicyVersion>`
     - `RejectAsync(Guid versionId, string actor, string? reason, CancellationToken ct) -> Task<PolicyVersion>`
@@ -256,7 +259,7 @@ docs/adr/
 
 - [ ] **Step 1: Write failing unit & architecture tests**
   - `ArchitectureTests.Retrieval_MustNotDependOn_Governance`: asserts `Types.InAssembly(typeof(RetrievalMarker).Assembly).ShouldNot().HaveDependencyOn("AuraMarket.Governance").GetResult().IsSuccessful == true`.
-  - `VersionStateMachineTests`: `[Theory]` covering all legal transitions (`Draft->InReview`, `InReview->ApprovedIndexing`, `InReview->Rejected`, `ApprovedIndexing->Active`, `Active->Superseded`, `Active->Revoked`) and illegal transitions (`Draft->Active`, `Rejected->ApprovedIndexing`, `Superseded->Active`, `Revoked->Active`, `Draft->Revoked`, etc.) asserting `ConflictException`.
+  - `VersionStateMachineTests`: `[Theory]` covering all legal transitions (`Draft->InReview`, `Draft->Withdrawn`, `InReview->Withdrawn`, `InReview->ApprovedIndexing`, `InReview->Rejected`, `ApprovedIndexing->Active`, `ApprovedIndexing->IndexingFailed`, `Active->Superseded`, `Active->Revoked`) and illegal transitions (`Draft->Active`, `Rejected->ApprovedIndexing`, `Withdrawn->InReview`, `IndexingFailed->Active`, `Superseded->Active`, `Revoked->Active`, `Draft->Revoked`, etc.) asserting `ConflictException`.
   - `PolicyGovernanceServiceTests`:
     - `UpdateDraftContent_WhenNotDraft_ThrowsConflict` (AC2)
     - `Approve_WhenApproverEqualsAuthor_ThrowsForbidden_AndWritesAuditRow` (AC4, T10)
@@ -303,6 +306,7 @@ docs/adr/
   - `POST /api/policies/{policyId}/versions` (`Merchant`)
   - `PUT /api/versions/{versionId}` (`Merchant`)
   - `POST /api/versions/{versionId}/submit` (`Merchant`)
+  - `POST /api/versions/{versionId}/withdraw` (`Merchant` — `Draft` or `InReview` → `Withdrawn`)
   - `POST /api/versions/{versionId}/approve` (`ComplianceOfficer`)
   - `POST /api/versions/{versionId}/reject` (`ComplianceOfficer`)
   - `POST /api/versions/{versionId}/revoke` (`ComplianceOfficer`)
@@ -311,6 +315,7 @@ docs/adr/
 - [ ] **Step 1: Write failing Governance API integration tests (AC1–AC7, T7a, T7b, T10, RF2)**
   In `tests/AuraMarket.IntegrationTests/GovernanceApiTests.cs` (each test creates its own unique `$"m_{Guid.NewGuid():N}"` merchant):
   - `CreateDraft_WhenDraftAlreadyExists_Returns409ProblemDetails` (AC1)
+  - `WithdrawDraftOrInReview_FreesSlot_AllowingNewDraft` (verifies `Draft`/`InReview` -> `Withdrawn` unblocks `ux_policy_versions_one_in_progress`)
   - `EditNonDraftVersion_Returns409ProblemDetails` (AC2)
   - `IllegalTransition_Returns409WithProblemDetailsExplanation` (AC3)
   - `ApproveOwnVersion_Returns403_AndLogsDeniedAudit` (AC4, T10)
@@ -358,12 +363,11 @@ docs/adr/
   - `IEmbeddingProvider.EmbedAsync(string text, CancellationToken ct) -> Task<float[]>` (384-dim L2-normalized deterministic bag-of-word-hashes by default; Ollama `all-minilm` 384-dim optional via config `Providers:Embedding = "Ollama"`). Validates returned vector length equals `Embedding:Dimensions` (`384`).
   - `IIngestionRepository`:
     - `ClaimNextOutboxBatchAsync(int batchSize, TimeSpan lease, CancellationToken ct)` — short transaction using `FOR UPDATE SKIP LOCKED` to set `locked_until = now() + @lease`, then releases DB lock before external embedding calls.
-    - `ReplaceVersionChunksAtomicAsync(Guid versionId, IReadOnlyList<PolicyChunk> chunks, CancellationToken ct)` — single transaction deleting any stale chunks for `versionId` and inserting all pre-embedded chunks together (never one-by-one outside a transaction).
-    - `ActivateVersionTransactionAsync(Guid versionId, Guid outboxId, int expectedChunkCount, CancellationToken ct)` — single DB transaction using explicit SQL in fixed order:
+    - `ReplaceChunksAndActivateTransactionAsync(Guid versionId, Guid outboxId, IReadOnlyList<PolicyChunk> chunks, CancellationToken ct)` — **single** atomic DB transaction (validated via `IVersionActivationPort` / `VersionStateMachine`):
       1. If version is already `Active`, just mark outbox `processed_at = now()` (idempotent).
-      2. Verify `SELECT COUNT(*) FROM policy_chunks WHERE version_id = @versionId` equals `expectedChunkCount` and `approved_at IS NOT NULL` (fail if partial).
-      3. Run `UPDATE policy_versions SET state = 'Superseded' WHERE policy_id = @policyId AND state = 'Active'` **before** `UPDATE policy_versions SET state = 'Active', activated_at = now() WHERE id = @versionId AND state = 'Approved'` (non-deferrable partial unique index requires Superseded first), append audit rows, and mark outbox `processed_at = now()`.
-    - `MarkOutboxFailedAsync(Guid outboxId, string error, TimeSpan backoff, CancellationToken ct)` (clears `locked_until`, sets `next_attempt_at`).
+      2. Verify `approved_at IS NOT NULL`, then `DELETE` any stale chunks for `versionId` and `INSERT` all pre-embedded chunks.
+      3. Run `UPDATE policy_versions SET state = 'Superseded' WHERE policy_id = @policyId AND state = 'Active'` **before** `UPDATE policy_versions SET state = 'Active', activated_at = now() WHERE id = @versionId AND state = 'Approved'` (non-deferrable partial unique index requires `Superseded` first), append Governance audit rows, and mark outbox `processed_at = now()`.
+    - `MarkOutboxFailedOrDeadLetterAsync(Guid outboxId, Guid versionId, string error, TimeSpan backoff, int maxAttempts, CancellationToken ct)` (clears `locked_until`, increments `attempts`; if `attempts >= maxAttempts`, transitions `ApprovedIndexing -> IndexingFailed` via `VersionStateMachine`, appends audit row, marks outbox processed, and frees the in-progress slot with 0 chunks).
   - `IndexingWorker.ProcessOneCycleAsync(CancellationToken ct) -> Task<int>` (callable directly in tests; `ExecuteAsync` respects `Worker:Enabled`).
 
 - [ ] **Step 1: Write failing Ingestion integration tests (AURA-4 AC1–AC5, RF4)**
@@ -371,16 +375,17 @@ docs/adr/
   - `ApprovedVersion_IsNotActive_UntilWorkerCompletesIndexing` (AC1, AC2: before `ProcessOneCycleAsync` runs, previous version stays Active and `policy_chunks` has 0 rows for new version)
   - `Activation_SupersedesPreviousActive_InSameTransaction_SetsActivatedAt_AndPreservesApprovedAt` (AC4: verifies `approved_at < activated_at` or `approved_at` equals approval timestamp, never overwritten at activation)
   - `DraftInReviewAndRejected_HaveZeroRowsInPolicyChunks` (AC5)
-  - `WorkerCrashMidIndexing_AndDuplicateOutboxDelivery_CompletesIdempotentlyWithoutPartialOrDuplicateChunks` (AC3, **RF4**: inject a failing embedder on chunk #2, run cycle → version remains `ApprovedIndexing`, `policy_chunks` has **0** rows for v2, previous stays `Active`; swap to healthy embedder, run cycle → all chunks inserted atomically and activated; re-insert duplicate `VersionApproved` outbox row for the now-`Active` version → no error, version stays `Active`, never self-superseded)
+  - `WorkerCrashMidIndexing_AndDuplicateOutboxDelivery_CompletesIdempotentlyWithoutPartialOrDuplicateChunks` (AC3, **RF4**: inject a failing embedder on chunk #2, run cycle → version remains `ApprovedIndexing`, `policy_chunks` has **0** rows for v2, previous stays `Active`; swap to healthy embedder, run cycle → all chunks inserted + activated atomically in one Tx; re-insert duplicate `VersionApproved` outbox row for the now-`Active` version → no error, version stays `Active`, never self-superseded)
+  - `ExceedingMaxRetries_TransitionsToIndexingFailed_AndFreesPolicySlot` (exhaust `MaxAttempts = 5` → `v2` becomes `IndexingFailed` with 0 chunks, `v1` stays `Active`, and merchant can immediately create `v3` Draft)
 
 - [ ] **Step 2: Run ingestion tests to verify they fail**
   Run: `dotnet test tests/AuraMarket.IntegrationTests --filter IngestionWorkerTests`
   Expected: FAIL (types not implemented).
 
-- [ ] **Step 3: Implement `MarkdownPolicyChunker`, `DeterministicHashEmbeddingProvider`, `OllamaEmbeddingProvider`, `IngestionRepository`, and `IndexingWorker`**
-  - Compute all chunks and embeddings in memory BEFORE opening the DB transaction to replace chunks (`ReplaceVersionChunksAtomicAsync`), then verify chunk count and run explicit-SQL activation (`Superseded` first, then `Active`).
-  - Exponential backoff on failure (`2^attempts` seconds, capped at 60s).
-  - Never process versions whose current DB state is not `ApprovedIndexing` (if `Active`, mark outbox processed; if `Rejected`/`Revoked`/`Superseded`, mark outbox processed as no-op).
+- [ ] **Step 3: Implement `MarkdownPolicyChunker`, `DeterministicHashEmbeddingProvider`, `OllamaEmbeddingProvider`, `IngestionRepository`, `IVersionActivationPort`, and `IndexingWorker`**
+  - Compute all chunks and embeddings in memory BEFORE opening the single DB transaction `ReplaceChunksAndActivateTransactionAsync` (chunks + `Superseded` first + `Active` + audit + outbox done).
+  - Exponential backoff on failure (`2^attempts` seconds, capped at 60s), dead-lettering to `IndexingFailed` after `MaxAttempts = 5`.
+  - Never process versions whose current DB state is not `ApprovedIndexing` (if `Active`, mark outbox processed; if `Rejected`/`Revoked`/`Withdrawn`/`IndexingFailed`/`Superseded`, mark outbox processed as no-op).
 
 - [ ] **Step 4: Run ingestion tests to verify they pass**
   Run: `dotnet test tests/AuraMarket.IntegrationTests --filter IngestionWorkerTests`
@@ -416,7 +421,7 @@ docs/adr/
   - `IGroundednessJudge.IsEntailedAsync(string sentence, IReadOnlyList<string> citedChunkTexts, CancellationToken ct) -> Task<bool>`:
     - `LlmGroundednessJudge` (`Providers:Groundedness = "Llm"`): runs `NumberDurationVerifier` first (fast deterministic fail), then calls LLM judge endpoint (Ollama/OpenAI-compatible) asking strictly for entailed `YES`/`NO`.
     - `DeterministicPassThroughFakeJudge` (`Providers:Groundedness = "Fake"`, default offline mode and tests): runs `NumberDurationVerifier` strictly and treats entailment as pass-through (or scripted outcomes in tests) so offline runs never require a live LLM.
-  - `AnswerComposer.ComposeAsync(string question, IReadOnlyList<RetrievedChunk> guardedChunks, DateTimeOffset snapshotAt, CancellationToken ct) -> Task<PolicyQueryResponse>`: runs Citation check → Coverage → Groundedness; if 0 sentences remain, returns `new PolicyQueryResponse("No approved policy found", [], snapshotAt)`.
+  - `AnswerComposer.ComposeAsync(string question, IReadOnlyList<RetrievedChunk> guardedChunks, DateTimeOffset snapshotAt, CancellationToken ct) -> Task<PolicyQueryResponse>`: runs Citation check → Coverage → Groundedness, then prunes any citation in `citations[]` no longer referenced by a surviving sentence (so dropped sentences never leave orphaned citations); if 0 sentences remain, returns `new PolicyQueryResponse("No approved policy found", [], snapshotAt)`.
 
 - [ ] **Step 1: Write failing Retrieval unit tests (T9, T9a, T9b, T9c, T9d, RF1)**
   - `ActiveVersionGuardTests`: drops non-active chunks before LLM is ever invoked; empty guarded set returns `"No approved policy found"` without calling `IChatProvider`.
@@ -637,7 +642,7 @@ docs/adr/
 - Produces: Complete submission-ready documentation satisfying C7 and AURA-8.
 
 - [ ] **Step 1: Write `docs/adr/ADR-001.md` through `docs/adr/ADR-007.md`**
-  Use consistent structure in each ADR: `Status`, `Context`, `Decision`, `Consequences`, `Alternatives Considered`. Ensure `ADR-001` or `ADR-002` notes Q2 future extension (effective-from date), and `ADR-004` documents the future embedding-model switch (`embedding_model` column + atomic flip).
+  Use consistent structure in each ADR: `Status`, `Context`, `Decision`, `Consequences`, `Alternatives Considered`. Ensure `ADR-001` documents the Governance/Ingestion boundary (`IVersionActivationPort` + shared-DB atomic activation transaction) and `ADR-001` or `ADR-002` notes Q2 future extension (effective-from date), and `ADR-004` documents the future embedding-model switch (`embedding_model` column + atomic flip).
 
 - [ ] **Step 2: Update `README.md` with all AURA-8 required sections**
   Include: Run Steps (`docker compose up --build` and local CLI), Test Steps (`dotnet test` and `npm --prefix web test -- --run`), Mermaid architecture diagram, `web/` under Architecture, ADR Index table, provider modes note (offline default uses deterministic number/duration verification + pass-through entailment fake; `Providers:Groundedness = "Llm"` enables the LLM judge), Known Limitations / Failure Modes (worker down, LLM paraphrase, hashing embedder recall, DB `now()` clock skew, spoofable `X-Aura-Role`/`X-Aura-Actor` headers limiting four-eyes enforcement to trusted callers), and AI Usage section.
