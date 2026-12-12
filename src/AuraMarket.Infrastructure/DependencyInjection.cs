@@ -13,11 +13,17 @@ public static class DependencyInjection
         this IServiceCollection services,
         IConfiguration configuration)
     {
-        var connectionString = configuration.GetConnectionString("DefaultConnection")
-            ?? throw new InvalidOperationException("ConnectionStrings:DefaultConnection is not configured.");
+        services.AddDbContext<AuraMarketDbContext>((sp, options) =>
+        {
+            var resolvedConfiguration = sp.GetService<IConfiguration>() ?? configuration;
+            var connectionString = resolvedConfiguration.GetConnectionString("DefaultConnection");
+            if (string.IsNullOrWhiteSpace(connectionString))
+            {
+                throw new InvalidOperationException("ConnectionStrings:DefaultConnection is not configured.");
+            }
 
-        services.AddDbContext<AuraMarketDbContext>(options =>
-            options.UseNpgsql(connectionString, npgsql => npgsql.UseVector()));
+            options.UseNpgsql(connectionString, npgsql => npgsql.UseVector());
+        });
 
         services.AddSingleton<IClock, SystemClock>();
 

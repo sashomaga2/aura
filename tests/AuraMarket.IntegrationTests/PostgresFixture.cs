@@ -1,7 +1,6 @@
 using AuraMarket.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
-using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Testcontainers.PostgreSql;
@@ -28,14 +27,10 @@ public sealed class PostgresFixture : WebApplicationFactory<Program>, IAsyncLife
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
-        builder.ConfigureAppConfiguration((_, config) =>
-        {
-            config.AddInMemoryCollection(new Dictionary<string, string?>
-            {
-                ["ConnectionStrings:DefaultConnection"] = _postgres.GetConnectionString(),
-                ["Worker:Enabled"] = "false"
-            });
-        });
+        // UseSetting populates host configuration before Program.cs calls AddAuraMarketInfrastructure(builder.Configuration);
+        // ConfigureAppConfiguration runs too late (during builder.Build()).
+        builder.UseSetting("ConnectionStrings:DefaultConnection", _postgres.GetConnectionString());
+        builder.UseSetting("Worker:Enabled", "false");
     }
 
     public async Task InitializeAsync()

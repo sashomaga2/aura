@@ -1,4 +1,6 @@
 using System.Net;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace AuraMarket.IntegrationTests;
 
@@ -30,5 +32,15 @@ public sealed class SmokeTests : IClassFixture<PostgresFixture>
         Assert.Equal(9, activeCount);
         Assert.True(draftCount >= 3);
         Assert.True(supersededCount >= 3);
+    }
+
+    [Fact]
+    public void Configuration_OverridesConnectionStringAndDisablesWorker()
+    {
+        using var scope = _fixture.ScopeFactory.CreateScope();
+        var configuration = scope.ServiceProvider.GetRequiredService<IConfiguration>();
+
+        Assert.Equal(_fixture.ConnectionString, configuration.GetConnectionString("DefaultConnection"));
+        Assert.False(configuration.GetValue<bool>("Worker:Enabled", true));
     }
 }
