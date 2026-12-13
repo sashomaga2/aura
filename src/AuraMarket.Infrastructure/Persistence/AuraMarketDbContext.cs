@@ -2,6 +2,7 @@ using AuraMarket.Governance.Entities;
 using AuraMarket.Ingestion.Entities;
 using AuraMarket.Retrieval.Models;
 using Microsoft.EntityFrameworkCore;
+using NpgsqlTypes;
 
 namespace AuraMarket.Infrastructure.Persistence;
 
@@ -151,6 +152,10 @@ public sealed class AuraMarketDbContext : DbContext
                 .HasColumnName("created_at")
                 .HasDefaultValueSql("now()")
                 .IsRequired();
+            entity.Property<NpgsqlTsVector>("SearchVector")
+                .HasColumnName("search_vector")
+                .HasColumnType("tsvector")
+                .HasComputedColumnSql("to_tsvector('english', content)", stored: true);
 
             entity.HasOne<PolicyVersion>()
                 .WithMany()
@@ -160,6 +165,10 @@ public sealed class AuraMarketDbContext : DbContext
             entity.HasIndex(c => new { c.VersionId, c.ChunkNo })
                 .IsUnique()
                 .HasDatabaseName("ux_policy_chunks_version_chunk_no");
+
+            entity.HasIndex("SearchVector")
+                .HasDatabaseName("ix_policy_chunks_search_vector")
+                .HasMethod("GIN");
         });
 
         modelBuilder.Entity<OutboxMessage>(entity =>

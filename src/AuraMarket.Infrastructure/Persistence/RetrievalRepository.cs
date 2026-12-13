@@ -10,13 +10,14 @@ using NpgsqlTypes;
 namespace AuraMarket.Infrastructure.Persistence;
 
 /// <summary>
-/// Read-only PostgreSQL + pgvector implementation of <see cref="IRetrievalRepository"/>
-/// querying strictly <c>policy_chunks</c> joined to <c>active_policy_versions</c>.
+/// Read-only PostgreSQL + pgvector + FTS hybrid implementation of <see cref="IRetrievalRepository"/>
+/// querying strictly <c>policy_chunks</c> joined to <c>active_policy_versions</c> with RRF fusion.
 /// </summary>
 public sealed class RetrievalRepository : IRetrievalRepository
 {
     private readonly AuraMarketDbContext _db;
     private readonly RetrievalOptions _options;
+    private readonly string _fallbackUnitVectorLiteral;
 
     public RetrievalRepository(AuraMarketDbContext db, RetrievalOptions? options = null)
     {
@@ -36,6 +37,10 @@ public sealed class RetrievalRepository : IRetrievalRepository
                 nameof(options),
                 "MinCosineSimilarity must be between 0.0 and 1.0.");
         }
+
+        var fallback = new float[_options.ExpectedDimensions];
+        fallback[0] = 1f;
+        _fallbackUnitVectorLiteral = VectorLiteralFormatter.Format(fallback);
     }
 
     public async Task<IReadOnlySet<Guid>> GetActiveVersionIdsAsync(
@@ -93,40 +98,105 @@ public sealed class RetrievalRepository : IRetrievalRepository
                 nameof(queryVector));
         }
 
-        if (!HasNonZeroMagnitude(queryVector))
+        var hasVector = HasNonZeroMagnitude(queryVector);
+        var vectorLiteral = hasVector
+            ? VectorLiteralFormatter.Format(queryVector)
+            : _fallbackUnitVectorLiteral;
+
+        var sanitizedQuery = rawQuery?.Replace("\0", string.Empty, StringComparison.Ordinal);
+        var normalizedRawQuery = string.IsNullOrWhiteSpace(sanitizedQuery) ? null : sanitizedQuery.Trim();
+        var hasRawQuery = normalizedRawQuery is not null;
+
+        if (!hasVector && !hasRawQuery)
         {
-            throw new ArgumentException("Query vector must contain at least one non-zero coordinate.", nameof(queryVector));
+            return [];
         }
 
-        var vectorLiteral = VectorLiteralFormatter.Format(queryVector);
         var normalizedMerchantId = string.IsNullOrWhiteSpace(merchantId) ? null : merchantId.Trim();
+        var candidateLimit = (int)Math.Min((long)topK * 2L, int.MaxValue);
 
         return await ExecuteWithConnectionAsync(async (conn, tx, token) =>
         {
             const string sql = """
-                SELECT c.id,
-                       v.policy_id,
-                       v.merchant_id,
-                       v.policy_type,
-                       v.version_id,
-                       v.version_number,
-                       v.approved_at,
-                       v.approved_by,
-                       c.chunk_no,
-                       c.content,
-                       (1.0 - (c.embedding <=> CAST(@queryVector AS vector))) AS score
-                FROM policy_chunks c
-                JOIN active_policy_versions v ON v.version_id = c.version_id
-                WHERE (@merchantId IS NULL OR v.merchant_id = @merchantId)
-                  AND (1.0 - (c.embedding <=> CAST(@queryVector AS vector))) >= @minCosineSimilarity
-                ORDER BY c.embedding <=> CAST(@queryVector AS vector) ASC
+                WITH vec AS (
+                    SELECT c.id AS chunk_id,
+                           v.policy_id,
+                           v.merchant_id,
+                           v.policy_type,
+                           v.version_id,
+                           v.version_number,
+                           v.approved_at,
+                           v.approved_by,
+                           c.chunk_no,
+                           c.content,
+                           ROW_NUMBER() OVER (
+                               ORDER BY (c.embedding <=> CAST(@queryVector AS vector)) ASC,
+                                        c.version_id ASC,
+                                        c.chunk_no ASC
+                           ) AS rk
+                    FROM policy_chunks c
+                    JOIN active_policy_versions v ON v.version_id = c.version_id
+                    WHERE @hasVector
+                      AND (@merchantId IS NULL OR v.merchant_id = @merchantId)
+                      AND (1.0 - (c.embedding <=> CAST(@queryVector AS vector))) >= @minCosineSimilarity
+                    ORDER BY (c.embedding <=> CAST(@queryVector AS vector)) ASC,
+                             c.version_id ASC,
+                             c.chunk_no ASC
+                    LIMIT @candidateLimit
+                ),
+                fts AS (
+                    SELECT c.id AS chunk_id,
+                           v.policy_id,
+                           v.merchant_id,
+                           v.policy_type,
+                           v.version_id,
+                           v.version_number,
+                           v.approved_at,
+                           v.approved_by,
+                           c.chunk_no,
+                           c.content,
+                           ROW_NUMBER() OVER (
+                               ORDER BY ts_rank(c.search_vector, websearch_to_tsquery('english', @rawQuery)) DESC,
+                                        c.version_id ASC,
+                                        c.chunk_no ASC
+                           ) AS rk
+                    FROM policy_chunks c
+                    JOIN active_policy_versions v ON v.version_id = c.version_id
+                    WHERE @hasRawQuery
+                      AND (@merchantId IS NULL OR v.merchant_id = @merchantId)
+                      AND c.search_vector @@ websearch_to_tsquery('english', @rawQuery)
+                    ORDER BY ts_rank(c.search_vector, websearch_to_tsquery('english', @rawQuery)) DESC,
+                             c.version_id ASC,
+                             c.chunk_no ASC
+                    LIMIT @candidateLimit
+                )
+                SELECT COALESCE(vec.chunk_id, fts.chunk_id) AS id,
+                       COALESCE(vec.policy_id, fts.policy_id) AS policy_id,
+                       COALESCE(vec.merchant_id, fts.merchant_id) AS merchant_id,
+                       COALESCE(vec.policy_type, fts.policy_type) AS policy_type,
+                       COALESCE(vec.version_id, fts.version_id) AS version_id,
+                       COALESCE(vec.version_number, fts.version_number) AS version_number,
+                       COALESCE(vec.approved_at, fts.approved_at) AS approved_at,
+                       COALESCE(vec.approved_by, fts.approved_by) AS approved_by,
+                       COALESCE(vec.chunk_no, fts.chunk_no) AS chunk_no,
+                       COALESCE(vec.content, fts.content) AS content,
+                       (COALESCE(1.0 / (60.0 + vec.rk), 0.0) + COALESCE(1.0 / (60.0 + fts.rk), 0.0))::double precision AS rrf_score
+                FROM vec
+                FULL OUTER JOIN fts ON fts.chunk_id = vec.chunk_id
+                ORDER BY rrf_score DESC,
+                         COALESCE(vec.version_id, fts.version_id) ASC,
+                         COALESCE(vec.chunk_no, fts.chunk_no) ASC
                 LIMIT @topK;
                 """;
 
             await using var cmd = new NpgsqlCommand(sql, conn, tx);
+            cmd.Parameters.Add("hasVector", NpgsqlDbType.Boolean).Value = hasVector;
             cmd.Parameters.Add("queryVector", NpgsqlDbType.Text).Value = vectorLiteral;
+            cmd.Parameters.Add("hasRawQuery", NpgsqlDbType.Boolean).Value = hasRawQuery;
+            cmd.Parameters.Add("rawQuery", NpgsqlDbType.Text).Value = normalizedRawQuery ?? string.Empty;
             cmd.Parameters.Add("merchantId", NpgsqlDbType.Text).Value = (object?)normalizedMerchantId ?? DBNull.Value;
             cmd.Parameters.Add("minCosineSimilarity", NpgsqlDbType.Double).Value = _options.MinCosineSimilarity;
+            cmd.Parameters.Add("candidateLimit", NpgsqlDbType.Integer).Value = candidateLimit;
             cmd.Parameters.Add("topK", NpgsqlDbType.Integer).Value = topK;
 
             var chunks = new List<RetrievedChunk>();
