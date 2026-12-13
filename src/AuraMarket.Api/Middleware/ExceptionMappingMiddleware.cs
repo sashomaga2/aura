@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using AuraMarket.Contracts;
 using AuraMarket.Governance.Exceptions;
+using AuraMarket.Retrieval.Exceptions;
 
 namespace AuraMarket.Api.Middleware;
 
@@ -32,17 +33,12 @@ public sealed partial class ExceptionMappingMiddleware(
         switch (ex)
         {
             case ValidationException validationEx:
-            {
-                var errors = validationEx.Errors.Count > 0
-                    ? new Dictionary<string, string[]>(validationEx.Errors, StringComparer.Ordinal)
-                    : new Dictionary<string, string[]>(StringComparer.Ordinal)
-                    {
-                        ["request"] = [validationEx.Message]
-                    };
-
-                await WriteValidationProblemAsync(context, errors, validationEx.Message);
+                await WriteValidationErrorsAsync(context, validationEx.Errors, validationEx.Message);
                 break;
-            }
+
+            case QueryValidationException queryValidationEx:
+                await WriteValidationErrorsAsync(context, queryValidationEx.Errors, queryValidationEx.Message);
+                break;
 
             case BadHttpRequestException badRequestEx:
             {
@@ -88,6 +84,21 @@ public sealed partial class ExceptionMappingMiddleware(
                     "An unexpected error occurred while processing the request.");
                 break;
         }
+    }
+
+    private static Task WriteValidationErrorsAsync(
+        HttpContext context,
+        IReadOnlyDictionary<string, string[]> sourceErrors,
+        string detail)
+    {
+        var errors = sourceErrors.Count > 0
+            ? new Dictionary<string, string[]>(sourceErrors, StringComparer.Ordinal)
+            : new Dictionary<string, string[]>(StringComparer.Ordinal)
+            {
+                ["request"] = [detail]
+            };
+
+        return WriteValidationProblemAsync(context, errors, detail);
     }
 
     private static Task WriteValidationProblemAsync(

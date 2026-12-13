@@ -1,3 +1,4 @@
+using System.Globalization;
 using AuraMarket.Governance.Abstractions;
 using AuraMarket.Governance.Services;
 using AuraMarket.Infrastructure.Persistence;
@@ -8,6 +9,12 @@ using AuraMarket.Ingestion.Chunking;
 using AuraMarket.Ingestion.Embedding;
 using AuraMarket.Ingestion.Guards;
 using AuraMarket.Ingestion.Workers;
+using AuraMarket.Retrieval.Abstractions;
+using AuraMarket.Retrieval.Guards;
+using AuraMarket.Retrieval.Models;
+using AuraMarket.Retrieval.Providers;
+using AuraMarket.Retrieval.Services;
+using AuraMarket.Retrieval.Verification;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -38,7 +45,30 @@ public static class DependencyInjection
             throw new InvalidOperationException("Embedding:Dimensions must be positive.");
         }
 
-        services.AddSingleton<IClock, SystemClock>();
+        var minCosineSimilarity = ReadDouble(configuration, "Retrieval:MinCosineSimilarity", 0.2);
+        if (!double.IsFinite(minCosineSimilarity) || minCosineSimilarity < 0.0 || minCosineSimilarity > 1.0)
+        {
+            throw new InvalidOperationException("Retrieval:MinCosineSimilarity must be between 0.0 and 1.0.");
+        }
+
+        var topK = ReadInt(configuration, "Retrieval:TopK", 5);
+        if (topK <= 0)
+        {
+            throw new InvalidOperationException("Retrieval:TopK must be positive.");
+        }
+
+        var retrievalOptions = new RetrievalOptions
+        {
+            MinCosineSimilarity = minCosineSimilarity,
+            TopK = topK,
+            ExpectedDimensions = embeddingDimensions
+        };
+        services.AddSingleton(retrievalOptions);
+
+        services.AddSingleton<SystemClock>();
+        services.AddSingleton<IClock>(sp => sp.GetRequiredService<SystemClock>());
+        services.AddSingleton<IRetrievalClock>(sp => sp.GetRequiredService<SystemClock>());
+
         services.AddScoped<GovernanceRepository>();
         services.AddScoped<IGovernanceRepository>(sp => sp.GetRequiredService<GovernanceRepository>());
         services.AddScoped<PolicyGovernanceService>();
@@ -47,7 +77,11 @@ public static class DependencyInjection
 
         services.AddSingleton<IPolicyChunker, MarkdownPolicyChunker>();
         RegisterEmbeddingProvider(services, configuration, embeddingDimensions);
-        RegisterPolicyContentScanner(services, configuration);
+        RegisterInputGuards(services, configuration);
+        RegisterChatProvider(services, configuration);
+        RegisterGroundednessJudge(services, configuration);
+
+        services.AddSingleton<IQueryEmbedder, EmbeddingProviderQueryEmbedderAdapter>();
 
         services.AddScoped<IngestionRepository>(sp =>
             new IngestionRepository(
@@ -55,6 +89,14 @@ public static class DependencyInjection
                 sp.GetRequiredService<IVersionActivationPort>(),
                 embeddingDimensions));
         services.AddScoped<IIngestionRepository>(sp => sp.GetRequiredService<IngestionRepository>());
+
+        services.AddScoped<RetrievalRepository>();
+        services.AddScoped<IRetrievalRepository>(sp => sp.GetRequiredService<RetrievalRepository>());
+        services.AddScoped<ISecurityAuditLogger, SecurityAuditLogger>();
+        services.AddScoped<ActiveVersionGuard>();
+        services.AddSingleton<CitationVerifier>();
+        services.AddScoped<AnswerComposer>();
+        services.AddScoped<PolicyQueryService>();
 
         var workerEnabled = ReadBool(configuration, "Worker:Enabled", true);
         var workerOptions = new IndexingWorkerOptions
@@ -116,7 +158,7 @@ public static class DependencyInjection
             $"Unsupported Providers:Embedding '{providerName}'. Supported values: 'Deterministic', 'Ollama'.");
     }
 
-    private static void RegisterPolicyContentScanner(
+    private static void RegisterInputGuards(
         IServiceCollection services,
         IConfiguration configuration)
     {
@@ -124,6 +166,7 @@ public static class DependencyInjection
         if (string.Equals(guardName, "Deterministic", StringComparison.OrdinalIgnoreCase))
         {
             services.AddSingleton<IPolicyContentScanner, DeterministicPatternPolicyScanner>();
+            services.AddSingleton<IInputGuard, DeterministicPatternInputGuard>();
             return;
         }
 
@@ -137,18 +180,105 @@ public static class DependencyInjection
             };
 
             services.AddSingleton<IPolicyContentScanner>(_ =>
-            {
-                var httpClient = new HttpClient
-                {
-                    Timeout = TimeSpan.FromSeconds(30)
-                };
-                return new PromptShieldsPolicyScanner(httpClient, options);
-            });
+                new PromptShieldsPolicyScanner(new HttpClient { Timeout = TimeSpan.FromSeconds(30) }, options));
+            services.AddSingleton<IInputGuard>(_ =>
+                new PromptShieldsInputGuard(new HttpClient { Timeout = TimeSpan.FromSeconds(30) }, options));
             return;
         }
 
         throw new InvalidOperationException(
             $"Unsupported Providers:InputGuard '{guardName}'. Supported values: 'Deterministic', 'PromptShields'.");
+    }
+
+    private static void RegisterChatProvider(
+        IServiceCollection services,
+        IConfiguration configuration)
+    {
+        var providerName = configuration["Providers:Chat"] ?? "ExtractiveMock";
+        if (string.Equals(providerName, "ExtractiveMock", StringComparison.OrdinalIgnoreCase))
+        {
+            services.AddSingleton<IChatProvider>(_ => new ExtractiveMockChatProvider());
+            return;
+        }
+
+        if (string.Equals(providerName, "OpenAiCompatible", StringComparison.OrdinalIgnoreCase))
+        {
+            var options = new OpenAiCompatibleChatOptions
+            {
+                Endpoint = FirstNonEmpty(
+                    "http://localhost:11434",
+                    configuration["OpenAiCompatibleChat:Endpoint"],
+                    configuration["Ollama:Endpoint"]),
+                ApiKey = FirstNonEmptyOrNull(configuration["OpenAiCompatibleChat:ApiKey"]),
+                Model = FirstNonEmpty(
+                    "llama3.2",
+                    configuration["OpenAiCompatibleChat:Model"],
+                    configuration["Ollama:ChatModel"]),
+                Temperature = ReadDouble(configuration, "OpenAiCompatibleChat:Temperature", 0.0)
+            };
+
+            services.AddSingleton<IChatProvider>(_ =>
+                new OpenAiCompatibleChatProvider(new HttpClient { Timeout = TimeSpan.FromSeconds(60) }, options));
+            return;
+        }
+
+        throw new InvalidOperationException(
+            $"Unsupported Providers:Chat '{providerName}'. Supported values: 'ExtractiveMock', 'OpenAiCompatible'.");
+    }
+
+    private static void RegisterGroundednessJudge(
+        IServiceCollection services,
+        IConfiguration configuration)
+    {
+        var providerName = configuration["Providers:Groundedness"] ?? "Fake";
+        if (string.Equals(providerName, "Fake", StringComparison.OrdinalIgnoreCase))
+        {
+            services.AddSingleton<IGroundednessJudge>(_ => new DeterministicPassThroughFakeJudge());
+            return;
+        }
+
+        if (string.Equals(providerName, "Llm", StringComparison.OrdinalIgnoreCase))
+        {
+            var options = new LlmGroundednessJudgeOptions
+            {
+                Endpoint = FirstNonEmpty(
+                    "http://localhost:11434",
+                    configuration["LlmGroundednessJudge:Endpoint"],
+                    configuration["OpenAiCompatibleChat:Endpoint"],
+                    configuration["Ollama:Endpoint"]),
+                ApiKey = FirstNonEmptyOrNull(
+                    configuration["LlmGroundednessJudge:ApiKey"],
+                    configuration["OpenAiCompatibleChat:ApiKey"]),
+                Model = FirstNonEmpty(
+                    "llama3.2",
+                    configuration["LlmGroundednessJudge:Model"],
+                    configuration["OpenAiCompatibleChat:Model"],
+                    configuration["Ollama:ChatModel"])
+            };
+
+            services.AddSingleton<IGroundednessJudge>(_ =>
+                new LlmGroundednessJudge(new HttpClient { Timeout = TimeSpan.FromSeconds(60) }, options));
+            return;
+        }
+
+        throw new InvalidOperationException(
+            $"Unsupported Providers:Groundedness '{providerName}'. Supported values: 'Fake', 'Llm'.");
+    }
+
+    private static string FirstNonEmpty(string fallback, params string?[] candidates) =>
+        FirstNonEmptyOrNull(candidates) ?? fallback;
+
+    private static string? FirstNonEmptyOrNull(params string?[] candidates)
+    {
+        foreach (var candidate in candidates)
+        {
+            if (!string.IsNullOrWhiteSpace(candidate))
+            {
+                return candidate.Trim();
+            }
+        }
+
+        return null;
     }
 
     private static bool ReadBool(IConfiguration configuration, string key, bool defaultValue)
@@ -172,7 +302,7 @@ public static class DependencyInjection
             return defaultValue;
         }
 
-        return int.TryParse(raw, System.Globalization.CultureInfo.InvariantCulture, out var parsed)
+        return int.TryParse(raw, CultureInfo.InvariantCulture, out var parsed)
             ? parsed
             : throw new InvalidOperationException($"Invalid integer configuration value for '{key}': '{raw}'.");
     }
@@ -185,7 +315,7 @@ public static class DependencyInjection
             return defaultValue;
         }
 
-        return double.TryParse(raw, System.Globalization.CultureInfo.InvariantCulture, out var parsed)
+        return double.TryParse(raw, CultureInfo.InvariantCulture, out var parsed)
             ? parsed
             : throw new InvalidOperationException($"Invalid numeric configuration value for '{key}': '{raw}'.");
     }

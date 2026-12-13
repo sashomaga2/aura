@@ -1,5 +1,3 @@
-using System.Globalization;
-using System.Text;
 using AuraMarket.Contracts;
 using AuraMarket.Governance.Abstractions;
 using AuraMarket.Governance.Entities;
@@ -173,7 +171,7 @@ public sealed class IngestionRepository(
                 chunk.Id == Guid.Empty ? Guid.NewGuid() : chunk.Id,
                 chunk.ChunkNo,
                 chunk.Content,
-                FormatVectorLiteral(coords)));
+                VectorLiteralFormatter.Format(coords)));
         }
 
         await using var tx = await _db.Database.BeginTransactionAsync(ct);
@@ -630,30 +628,6 @@ public sealed class IngestionRepository(
             pReason.Value = (object?)audit.Reason ?? DBNull.Value;
             await cmd.ExecuteNonQueryAsync(ct);
         }
-    }
-
-    private static string FormatVectorLiteral(ReadOnlySpan<float> coords)
-    {
-        var sb = new StringBuilder(coords.Length * 10 + 2);
-        sb.Append('[');
-        for (var i = 0; i < coords.Length; i++)
-        {
-            if (i > 0)
-            {
-                sb.Append(',');
-            }
-
-            var value = coords[i];
-            if (!float.IsFinite(value))
-            {
-                throw new InvalidOperationException($"Embedding coordinate at index {i} is not finite.");
-            }
-
-            sb.Append(value.ToString("R", CultureInfo.InvariantCulture));
-        }
-
-        sb.Append(']');
-        return sb.ToString();
     }
 
     private static string NormalizeError(string? error)

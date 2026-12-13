@@ -51,6 +51,7 @@ app.MapGet("/health", async (AuraMarketDbContext db, CancellationToken ct) =>
 });
 
 app.MapGovernanceEndpoints();
+app.MapQueryEndpoints();
 
 app.Run();
 
