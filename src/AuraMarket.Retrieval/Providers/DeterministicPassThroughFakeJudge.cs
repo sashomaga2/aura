@@ -1,11 +1,10 @@
 using AuraMarket.Retrieval.Abstractions;
-using AuraMarket.Retrieval.Verification;
 
 namespace AuraMarket.Retrieval.Providers;
 
 /// <summary>
-/// Offline groundedness judge enforcing deterministic exact number/duration verification
-/// with pass-through (or optionally scripted) semantic entailment.
+/// Offline groundedness judge providing pass-through (or optionally scripted) semantic entailment.
+/// Deterministic number/duration verification is enforced upstream in <see cref="Services.AnswerComposer"/>.
 /// </summary>
 public sealed class DeterministicPassThroughFakeJudge : IGroundednessJudge
 {
@@ -27,11 +26,6 @@ public sealed class DeterministicPassThroughFakeJudge : IGroundednessJudge
         if (string.IsNullOrWhiteSpace(sentence) ||
             citedChunkTexts is null ||
             citedChunkTexts.Count == 0)
-        {
-            return Task.FromResult(false);
-        }
-
-        if (!NumberDurationVerifier.AllNumbersAppearInChunks(sentence, citedChunkTexts))
         {
             return Task.FromResult(false);
         }

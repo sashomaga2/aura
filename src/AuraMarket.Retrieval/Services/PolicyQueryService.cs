@@ -23,6 +23,7 @@ public sealed class PolicyQueryService
     private readonly AnswerComposer _answerComposer;
     private readonly IRetrievalClock _clock;
     private readonly RetrievalOptions _options;
+    private readonly Action<string, Exception>? _onProviderOutage;
 
     public PolicyQueryService(
         IInputGuard inputGuard,
@@ -32,7 +33,8 @@ public sealed class PolicyQueryService
         ActiveVersionGuard activeVersionGuard,
         AnswerComposer answerComposer,
         IRetrievalClock clock,
-        RetrievalOptions? options = null)
+        RetrievalOptions? options = null,
+        Action<string, Exception>? onProviderOutage = null)
     {
         _inputGuard = inputGuard ?? throw new ArgumentNullException(nameof(inputGuard));
         _securityAuditLogger = securityAuditLogger ?? throw new ArgumentNullException(nameof(securityAuditLogger));
@@ -42,6 +44,7 @@ public sealed class PolicyQueryService
         _answerComposer = answerComposer ?? throw new ArgumentNullException(nameof(answerComposer));
         _clock = clock ?? throw new ArgumentNullException(nameof(clock));
         _options = options ?? new RetrievalOptions();
+        _onProviderOutage = onProviderOutage;
 
         if (_options.TopK <= 0)
         {
@@ -61,18 +64,38 @@ public sealed class PolicyQueryService
         var snapshotAt = _clock.UtcNow;
 
         // Layer 0: screen direct prompt injection before embedding, retrieval, or LLM invocation.
-        var guardResult = await _inputGuard.CheckQuestionAsync(normalizedQuestion, ct);
+        InputGuardResult guardResult;
+        try
+        {
+            guardResult = await _inputGuard.CheckQuestionAsync(normalizedQuestion, ct);
+        }
+        catch (Exception ex) when (ProviderOutageGuard.IsProviderOutageException(ex, ct))
+        {
+            _onProviderOutage?.Invoke("InputGuard", ex);
+            return FailClosed(snapshotAt);
+        }
+
         if (guardResult.IsFlagged)
         {
             var reason = string.IsNullOrWhiteSpace(guardResult.Reason)
                 ? "Blocked by Layer 0 input guard."
                 : guardResult.Reason;
             await _securityAuditLogger.LogBlockedQueryAsync(normalizedActor, normalizedRole, reason, ct);
-            return new PolicyQueryResponse(ProblemDetailsConstants.NoApprovedPolicyAnswer, [], snapshotAt);
+            return FailClosed(snapshotAt);
         }
 
         // Layer 1: embed question and search active policy chunks only.
-        var queryVector = await _queryEmbedder.EmbedQueryAsync(normalizedQuestion, ct);
+        float[] queryVector;
+        try
+        {
+            queryVector = await _queryEmbedder.EmbedQueryAsync(normalizedQuestion, ct);
+        }
+        catch (Exception ex) when (ProviderOutageGuard.IsProviderOutageException(ex, ct))
+        {
+            _onProviderOutage?.Invoke("QueryEmbedder", ex);
+            return FailClosed(snapshotAt);
+        }
+
         var candidates = await _retrievalRepository.SearchActiveChunksAsync(
             queryVector,
             normalizedQuestion,
@@ -86,6 +109,9 @@ public sealed class PolicyQueryService
         // Layer 3: grounded synthesis, citation/number verification, and fail-closed fallback.
         return await _answerComposer.ComposeAsync(normalizedQuestion, guardedChunks, snapshotAt, ct);
     }
+
+    private static PolicyQueryResponse FailClosed(DateTimeOffset snapshotAt) =>
+        new(ProblemDetailsConstants.NoApprovedPolicyAnswer, [], snapshotAt);
 
     private static (string Question, string? MerchantId) ValidateAndNormalizeRequest(PolicyQueryRequest? request)
     {

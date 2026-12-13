@@ -16,8 +16,8 @@ public sealed class LlmGroundednessJudgeOptions
 }
 
 /// <summary>
-/// Groundedness judge combining deterministic exact number/duration checking with
-/// an OpenAI-compatible / Ollama YES/NO entailment prompt failing closed on anything other than YES.
+/// Groundedness judge using an OpenAI-compatible / Ollama YES/NO entailment prompt
+/// that fails closed on anything other than explicit YES.
 /// </summary>
 public sealed partial class LlmGroundednessJudge : IGroundednessJudge
 {
@@ -55,11 +55,6 @@ public sealed partial class LlmGroundednessJudge : IGroundednessJudge
         ArgumentNullException.ThrowIfNull(citedChunkTexts);
 
         if (string.IsNullOrWhiteSpace(sentence) || citedChunkTexts.Count == 0)
-        {
-            return false;
-        }
-
-        if (!NumberDurationVerifier.AllNumbersAppearInChunks(sentence, citedChunkTexts))
         {
             return false;
         }

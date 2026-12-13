@@ -204,7 +204,73 @@ public sealed class GroundednessAndComposerTests
     }
 
     [Fact]
-    public async Task LlmGroundednessJudge_FastFailsOnNumberMismatchWithoutHttp_AndRequiresExplicitYes()
+    public async Task AnswerComposer_WithAlwaysTrueSpyJudge_DropsMismatchedNumbers_WithZeroJudgeCalls()
+    {
+        var thirtyDaysChunk = MakeChunk("Unopened electronics may be returned within 30 days of delivery.", 1);
+        var sixtyDaysDraft = new ChatDraft(
+            "Returns take 60 days [1].",
+            [new DraftCitation(1, "Unopened electronics may be returned within 30 days of delivery.")]);
+
+        var spyJudge60 = new AlwaysTrueSpyJudge();
+        var composer60 = new AnswerComposer(
+            new ScriptedChatProvider(sixtyDaysDraft),
+            new CitationVerifier(),
+            spyJudge60);
+
+        var response60 = await composer60.ComposeAsync("Return window?", [thirtyDaysChunk], SnapshotAt, CancellationToken.None);
+
+        Assert.Equal(ProblemDetailsConstants.NoApprovedPolicyAnswer, response60.Answer);
+        Assert.Empty(response60.Citations);
+        Assert.Equal(0, spyJudge60.CallCount);
+
+        var threeHundredDaysChunk = MakeChunk("Returns accepted within 300 days of delivery.", 1);
+        var thirtyDaysDraft = new ChatDraft(
+            "Returns accepted within 30 days [1].",
+            [new DraftCitation(1, "Returns accepted within 300 days of delivery.")]);
+
+        var spyJudge300 = new AlwaysTrueSpyJudge();
+        var composer300 = new AnswerComposer(
+            new ScriptedChatProvider(thirtyDaysDraft),
+            new CitationVerifier(),
+            spyJudge300);
+
+        var response300 = await composer300.ComposeAsync("Return window?", [threeHundredDaysChunk], SnapshotAt, CancellationToken.None);
+
+        Assert.Equal(ProblemDetailsConstants.NoApprovedPolicyAnswer, response300.Answer);
+        Assert.Empty(response300.Citations);
+        Assert.Equal(0, spyJudge300.CallCount);
+    }
+
+    [Fact]
+    public async Task DeterministicPassThroughFakeJudge_EvaluatesScriptOnly_WithoutDuplicatingNumberVerification()
+    {
+        var passThrough = new DeterministicPassThroughFakeJudge();
+
+        Assert.True(await passThrough.IsEntailedAsync(
+            "Returns take 60 days [1].",
+            ["Unopened electronics may be returned within 30 days."],
+            CancellationToken.None));
+
+        Assert.False(await passThrough.IsEntailedAsync(
+            "   ",
+            ["Unopened electronics may be returned within 30 days."],
+            CancellationToken.None));
+
+        Assert.False(await passThrough.IsEntailedAsync(
+            "Returns accepted within 30 days [1].",
+            [],
+            CancellationToken.None));
+
+        var scripted = new DeterministicPassThroughFakeJudge((sentence, _) =>
+            sentence.Contains("30 days", StringComparison.Ordinal));
+        Assert.False(await scripted.IsEntailedAsync(
+            "Returns take 60 days [1].",
+            ["Unopened electronics may be returned within 30 days."],
+            CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task LlmGroundednessJudge_RequiresExplicitYes_WithoutDuplicatingNumberVerification()
     {
         var httpCalls = 0;
         var currentAnswer = "YES";
@@ -236,18 +302,15 @@ public sealed class GroundednessAndComposerTests
                 Model = "llama3.2"
             });
 
-        // Number mismatch fast-fails without calling HTTP endpoint
-        var numberMismatch = await judge.IsEntailedAsync(
-            "Returns accepted within 60 days [1].",
-            ["Unopened electronics may be returned within 30 days."],
-            CancellationToken.None);
-        Assert.False(numberMismatch);
+        // Empty sentence / empty chunks fast-fail without HTTP
+        Assert.False(await judge.IsEntailedAsync("   ", ["Unopened electronics."], CancellationToken.None));
+        Assert.False(await judge.IsEntailedAsync("Valid sentence.", [], CancellationToken.None));
         Assert.Equal(0, httpCalls);
 
-        // Matching numbers + YES -> true (with temperature = 0)
+        // Judge handles LLM entailment only; number/duration enforcement lives in AnswerComposer
         currentAnswer = "YES";
         var entailed = await judge.IsEntailedAsync(
-            "Unopened electronics may be returned within 30 days [1].",
+            "Returns accepted within 60 days [1].",
             ["Unopened electronics may be returned within 30 days."],
             CancellationToken.None);
         Assert.True(entailed);
@@ -269,6 +332,46 @@ public sealed class GroundednessAndComposerTests
             "Unopened electronics may be returned within 30 days [1].",
             ["Unopened electronics may be returned within 30 days."],
             CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task AnswerComposer_WithLlmGroundednessJudge_FastFailsOnNumberMismatchWithoutHttp()
+    {
+        var httpCalls = 0;
+        var handler = new StubHttpMessageHandler(_ =>
+        {
+            httpCalls++;
+            const string json = """{"choices":[{"message":{"content":"YES"}}]}""";
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(json, Encoding.UTF8, "application/json")
+            };
+        });
+
+        using var client = new HttpClient(handler);
+        var judge = new LlmGroundednessJudge(
+            client,
+            new LlmGroundednessJudgeOptions
+            {
+                Endpoint = "http://localhost:11434",
+                Model = "llama3.2"
+            });
+
+        var chunk = MakeChunk("Unopened electronics may be returned within 30 days.", 1);
+        var mismatchedDraft = new ChatDraft(
+            "Returns accepted within 60 days [1].",
+            [new DraftCitation(1, "Unopened electronics may be returned within 30 days.")]);
+
+        var composer = new AnswerComposer(
+            new ScriptedChatProvider(mismatchedDraft),
+            new CitationVerifier(),
+            judge);
+
+        var response = await composer.ComposeAsync("Return window?", [chunk], SnapshotAt, CancellationToken.None);
+
+        Assert.Equal(ProblemDetailsConstants.NoApprovedPolicyAnswer, response.Answer);
+        Assert.Empty(response.Citations);
+        Assert.Equal(0, httpCalls);
     }
 
     [Fact]
@@ -379,6 +482,79 @@ public sealed class GroundednessAndComposerTests
         Assert.DoesNotContain("[2]", capturedUserPrompt);
     }
 
+    [Theory]
+    [InlineData("http")]
+    [InlineData("timeout")]
+    [InlineData("task_canceled_timeout")]
+    [InlineData("invalid_op")]
+    [InlineData("json")]
+    public async Task AnswerComposer_ExternalProviderOutages_FailClosed(string failureKind)
+    {
+        var chunk = MakeChunk("Unopened electronics may be returned within 30 days.", 1);
+        var validDraft = new ChatDraft(
+            "Unopened electronics may be returned within 30 days [1].",
+            [new DraftCitation(1, "Unopened electronics may be returned within 30 days.")]);
+
+        var outageChatComposer = new AnswerComposer(
+            new ThrowingChatProvider(() => CreateOutageException(failureKind)),
+            new CitationVerifier(),
+            new AlwaysTrueSpyJudge());
+
+        var chatResponse = await outageChatComposer.ComposeAsync("Return window?", [chunk], SnapshotAt, CancellationToken.None);
+        Assert.Equal(ProblemDetailsConstants.NoApprovedPolicyAnswer, chatResponse.Answer);
+        Assert.Empty(chatResponse.Citations);
+        Assert.Equal(SnapshotAt, chatResponse.RetrievalSnapshotAt);
+
+        var outageJudgeComposer = new AnswerComposer(
+            new ScriptedChatProvider(validDraft),
+            new CitationVerifier(),
+            new ThrowingJudge(() => CreateOutageException(failureKind)));
+
+        var judgeResponse = await outageJudgeComposer.ComposeAsync("Return window?", [chunk], SnapshotAt, CancellationToken.None);
+        Assert.Equal(ProblemDetailsConstants.NoApprovedPolicyAnswer, judgeResponse.Answer);
+        Assert.Empty(judgeResponse.Citations);
+        Assert.Equal(SnapshotAt, judgeResponse.RetrievalSnapshotAt);
+    }
+
+    [Fact]
+    public async Task AnswerComposer_CallerCancellation_PropagatesOperationCanceledException()
+    {
+        var chunk = MakeChunk("Unopened electronics may be returned within 30 days.", 1);
+        var validDraft = new ChatDraft(
+            "Unopened electronics may be returned within 30 days [1].",
+            [new DraftCitation(1, "Unopened electronics may be returned within 30 days.")]);
+
+        using var cts = new CancellationTokenSource();
+        await cts.CancelAsync();
+
+        var chatCancelingComposer = new AnswerComposer(
+            new ThrowingChatProvider(() => new OperationCanceledException(cts.Token)),
+            new CitationVerifier(),
+            new AlwaysTrueSpyJudge());
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            chatCancelingComposer.ComposeAsync("Return window?", [chunk], SnapshotAt, cts.Token));
+
+        var judgeCancelingComposer = new AnswerComposer(
+            new ScriptedChatProvider(validDraft),
+            new CitationVerifier(),
+            new ThrowingJudge(() => new TaskCanceledException("Canceled by caller", null, cts.Token)));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            judgeCancelingComposer.ComposeAsync("Return window?", [chunk], SnapshotAt, cts.Token));
+    }
+
+    private static Exception CreateOutageException(string kind) =>
+        kind switch
+        {
+            "http" => new HttpRequestException("Upstream provider unavailable"),
+            "timeout" => new TimeoutException("Provider timed out"),
+            "task_canceled_timeout" => new TaskCanceledException("HttpClient internal timeout"),
+            "invalid_op" => new InvalidOperationException("Malformed provider response"),
+            "json" => new JsonException("Malformed provider JSON"),
+            _ => throw new ArgumentOutOfRangeException(nameof(kind))
+        };
+
     private static RetrievedChunk MakeChunk(string content, int chunkNo) =>
         new(
             ChunkId: Guid.NewGuid(),
@@ -407,5 +583,37 @@ public sealed class GroundednessAndComposerTests
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
             Task.FromResult(responder(request));
+    }
+
+    private sealed class AlwaysTrueSpyJudge : IGroundednessJudge
+    {
+        public int CallCount { get; private set; }
+
+        public Task<bool> IsEntailedAsync(
+            string sentence,
+            IReadOnlyList<string> citedChunkTexts,
+            CancellationToken ct = default)
+        {
+            CallCount++;
+            return Task.FromResult(true);
+        }
+    }
+
+    private sealed class ThrowingChatProvider(Func<Exception> exceptionFactory) : IChatProvider
+    {
+        public Task<ChatDraft> GenerateDraftAsync(
+            string question,
+            IReadOnlyList<RetrievedChunk> guardedChunks,
+            CancellationToken ct = default) =>
+            Task.FromException<ChatDraft>(exceptionFactory());
+    }
+
+    private sealed class ThrowingJudge(Func<Exception> exceptionFactory) : IGroundednessJudge
+    {
+        public Task<bool> IsEntailedAsync(
+            string sentence,
+            IReadOnlyList<string> citedChunkTexts,
+            CancellationToken ct = default) =>
+            Task.FromException<bool>(exceptionFactory());
     }
 }

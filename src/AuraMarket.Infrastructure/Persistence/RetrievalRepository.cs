@@ -118,7 +118,16 @@ public sealed class RetrievalRepository : IRetrievalRepository
         return await ExecuteWithConnectionAsync(async (conn, tx, token) =>
         {
             const string sql = """
-                WITH vec AS (
+                WITH tsq AS (
+                    SELECT NULLIF(string_agg('(' || q::text || ')', ' | '), '')::tsquery AS query
+                    FROM (
+                        SELECT plainto_tsquery('english', tok) AS q
+                        FROM regexp_split_to_table(btrim(@rawQuery), '\s+') AS tok
+                        WHERE tok <> ''
+                    ) terms
+                    WHERE q::text <> ''
+                ),
+                vec AS (
                     SELECT c.id AS chunk_id,
                            v.policy_id,
                            v.merchant_id,
@@ -156,16 +165,18 @@ public sealed class RetrievalRepository : IRetrievalRepository
                            c.chunk_no,
                            c.content,
                            ROW_NUMBER() OVER (
-                               ORDER BY ts_rank(c.search_vector, websearch_to_tsquery('english', @rawQuery)) DESC,
+                               ORDER BY ts_rank(c.search_vector, tsq.query) DESC,
                                         c.version_id ASC,
                                         c.chunk_no ASC
                            ) AS rk
                     FROM policy_chunks c
                     JOIN active_policy_versions v ON v.version_id = c.version_id
+                    CROSS JOIN tsq
                     WHERE @hasRawQuery
+                      AND tsq.query IS NOT NULL
                       AND (@merchantId IS NULL OR v.merchant_id = @merchantId)
-                      AND c.search_vector @@ websearch_to_tsquery('english', @rawQuery)
-                    ORDER BY ts_rank(c.search_vector, websearch_to_tsquery('english', @rawQuery)) DESC,
+                      AND c.search_vector @@ tsq.query
+                    ORDER BY ts_rank(c.search_vector, tsq.query) DESC,
                              c.version_id ASC,
                              c.chunk_no ASC
                     LIMIT @candidateLimit

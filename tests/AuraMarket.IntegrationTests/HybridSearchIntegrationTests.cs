@@ -53,7 +53,7 @@ public sealed class HybridSearchIntegrationTests : IClassFixture<PostgresFixture
             customClient,
             merchantId,
             PolicyType.Return,
-            "# Return Policy\n\nUse code RMA-402 when requesting return authorization within 30 days.");
+            "# Return Policy\n\nReference tag RMA-402 for standard returns within 30 days.");
         await SubmitAsync(customClient, v1.Id);
         var v1Approved = await ApproveAsync(customClient, v1.Id, actor: "officer.ivanova");
 
@@ -105,6 +105,110 @@ public sealed class HybridSearchIntegrationTests : IClassFixture<PostgresFixture
             Assert.Equal(ProblemDetailsConstants.NoApprovedPolicyAnswer, nonActiveResponse.Answer);
             Assert.Empty(nonActiveResponse.Citations);
         }
+    }
+
+    [Fact]
+    public async Task HybridFts_NaturalLanguageQuestionWithExtraNonMatchingWords_RetrievesAndRanksMatchingRmaChunkFirst()
+    {
+        var orthogonalEmbedder = new OrthogonalPhaseEmbeddingProvider();
+        using var customFactory = _fixture.WithWebHostBuilder(builder =>
+        {
+            builder.ConfigureTestServices(services =>
+            {
+                services.Replace(ServiceDescriptor.Singleton<IEmbeddingProvider>(orthogonalEmbedder));
+            });
+        });
+
+        using var customClient = customFactory.CreateClient();
+        var merchantA = UniqueMerchant();
+
+        var activeA = await CreateDraftPolicyAsync(
+            customClient,
+            merchantA,
+            PolicyType.Return,
+            "General warehouse packaging guidance: inspect containers upon arrival.\n\n" +
+            "Use tag RMA-777 when damaged boxes arrive at the loading dock.");
+        await SubmitAsync(customClient, activeA.Id);
+        await ApproveAsync(customClient, activeA.Id, actor: "officer.ivanova");
+
+        var merchantB = UniqueMerchant();
+        var activeB = await CreateDraftPolicyAsync(
+            customClient,
+            merchantB,
+            PolicyType.Return,
+            "General warehouse packaging guidance: inspect containers upon arrival.\n\n" +
+            "Authorized return reference: RMA-777.");
+        await SubmitAsync(customClient, activeB.Id);
+        await ApproveAsync(customClient, activeB.Id, actor: "officer.ivanova");
+
+        Assert.True(await RunWorkerCycleAsync(customFactory.Services) >= 2);
+
+        var draftA = await CreateNewDraftVersionAsync(
+            customClient,
+            activeA.PolicyId,
+            "Draft pilot tag RMA-999 for damaged boxes.");
+        Assert.Equal(PolicyState.Draft, draftA.State);
+
+        // Switch embedder to orthogonal query vector e_1 (0.0 cosine similarity vs e_0 chunk vectors < 0.2)
+        // so retrieval depends strictly on FTS + RRF.
+        orthogonalEmbedder.IsQueryPhase = true;
+
+        foreach (var question in new[]
+        {
+            "What is the procedure for RMA-777 on damaged boxes?",
+            "What is the RMA-777 code for damaged boxes?"
+        })
+        {
+            var response = await QueryAsync(customClient, question, merchantA);
+            Assert.NotEqual(ProblemDetailsConstants.NoApprovedPolicyAnswer, response.Answer);
+            Assert.Contains("RMA-777", response.Answer, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("damaged boxes", response.Answer, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("RMA-999", response.Answer, StringComparison.OrdinalIgnoreCase);
+            var citation = Assert.Single(response.Citations);
+            Assert.Equal(activeA.Id, citation.VersionId);
+            Assert.Equal(merchantA, citation.MerchantId);
+        }
+
+        // Verify direct repository ranking for natural-language questions with extra words absent from chunks.
+        using (var scope = customFactory.Services.CreateScope())
+        {
+            var repo = scope.ServiceProvider.GetRequiredService<IRetrievalRepository>();
+            var queryVector = BasisVector(1, 1f);
+
+            var rmaCodeQueryResults = await repo.SearchActiveChunksAsync(
+                queryVector,
+                "What is the RMA code for damaged boxes?",
+                merchantA,
+                topK: 5,
+                CancellationToken.None);
+
+            Assert.NotEmpty(rmaCodeQueryResults);
+            Assert.Contains("RMA-777", rmaCodeQueryResults[0].Content, StringComparison.Ordinal);
+            Assert.Contains("damaged boxes", rmaCodeQueryResults[0].Content, StringComparison.Ordinal);
+            Assert.All(rmaCodeQueryResults, c => Assert.Equal(activeA.Id, c.VersionId));
+
+            var sparseMatchResults = await repo.SearchActiveChunksAsync(
+                queryVector,
+                "Please tell me the exact RMA-777 rule regarding damaged boxes today",
+                merchantB,
+                topK: 5,
+                CancellationToken.None);
+
+            Assert.NotEmpty(sparseMatchResults);
+            Assert.Equal("Authorized return reference: RMA-777.", sparseMatchResults[0].Content);
+            Assert.Equal(activeB.Id, sparseMatchResults[0].VersionId);
+        }
+
+        // End-to-end /api/query on merchantB where only "RMA-777" overlaps out of a 10-word sentence.
+        var sparseQueryResponse = await QueryAsync(
+            customClient,
+            "Please tell me the exact RMA-777 rule regarding damaged boxes today",
+            merchantB);
+        Assert.NotEqual(ProblemDetailsConstants.NoApprovedPolicyAnswer, sparseQueryResponse.Answer);
+        Assert.Contains("RMA-777", sparseQueryResponse.Answer, StringComparison.OrdinalIgnoreCase);
+        var sparseCitation = Assert.Single(sparseQueryResponse.Citations);
+        Assert.Equal(activeB.Id, sparseCitation.VersionId);
+        Assert.Equal(merchantB, sparseCitation.MerchantId);
     }
 
     [Fact]

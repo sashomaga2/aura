@@ -18,6 +18,7 @@ using AuraMarket.Retrieval.Verification;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace AuraMarket.Infrastructure;
 
@@ -95,8 +96,29 @@ public static class DependencyInjection
         services.AddScoped<ISecurityAuditLogger, SecurityAuditLogger>();
         services.AddScoped<ActiveVersionGuard>();
         services.AddSingleton<CitationVerifier>();
-        services.AddScoped<AnswerComposer>();
-        services.AddScoped<PolicyQueryService>();
+        services.AddScoped<AnswerComposer>(sp =>
+        {
+            var logger = sp.GetService<ILoggerFactory>()?.CreateLogger<AnswerComposer>();
+            return new AnswerComposer(
+                sp.GetRequiredService<IChatProvider>(),
+                sp.GetRequiredService<CitationVerifier>(),
+                sp.GetRequiredService<IGroundednessJudge>(),
+                CreateOutageWarningHandler(logger));
+        });
+        services.AddScoped<PolicyQueryService>(sp =>
+        {
+            var logger = sp.GetService<ILoggerFactory>()?.CreateLogger<PolicyQueryService>();
+            return new PolicyQueryService(
+                sp.GetRequiredService<IInputGuard>(),
+                sp.GetRequiredService<ISecurityAuditLogger>(),
+                sp.GetRequiredService<IQueryEmbedder>(),
+                sp.GetRequiredService<IRetrievalRepository>(),
+                sp.GetRequiredService<ActiveVersionGuard>(),
+                sp.GetRequiredService<AnswerComposer>(),
+                sp.GetRequiredService<IRetrievalClock>(),
+                sp.GetRequiredService<RetrievalOptions>(),
+                CreateOutageWarningHandler(logger));
+        });
 
         var workerEnabled = ReadBool(configuration, "Worker:Enabled", true);
         var workerOptions = new IndexingWorkerOptions
@@ -264,6 +286,14 @@ public static class DependencyInjection
         throw new InvalidOperationException(
             $"Unsupported Providers:Groundedness '{providerName}'. Supported values: 'Fake', 'Llm'.");
     }
+
+    private static Action<string, Exception>? CreateOutageWarningHandler(ILogger? logger) =>
+        logger is null
+            ? null
+            : (stage, ex) => logger.LogWarning(
+                ex,
+                "External AI provider outage at {Stage}; failing closed with no approved policy found.",
+                stage);
 
     private static string FirstNonEmpty(string fallback, params string?[] candidates) =>
         FirstNonEmptyOrNull(candidates) ?? fallback;

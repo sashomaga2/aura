@@ -175,14 +175,14 @@ flowchart TD
 
     subgraph L1["Layer 1 - Hybrid SQL CTE (after 384-dim embed)"]
         VEC["vec CTE: JOIN active_policy_versions, optional merchantId filter, cosine >= 0.2 floor, top 2k"]
-        FTS["fts CTE: JOIN active_policy_versions, optional merchantId filter, search_vector @@ websearch_to_tsquery, ts_rank, top 2k"]
+        FTS["fts CTE: JOIN active_policy_versions, optional merchantId filter, per-token plainto_tsquery OR, ts_rank, top 2k"]
         RRF["Full Outer Join -> RRF Score 1/(60+vec.rk) + 1/(60+fts.rk) LIMIT k"]
     end
 
     GUARD["Layer 2 - ActiveVersionGuard (re-check version_id against active_policy_versions before LLM)"]
     CHAT["IChatProvider (Extractive mock default or OpenAI-compatible via Infrastructure)"]
     CITE["Layer 3 - Deterministic CitationVerifier (no LLM: valid ref, verbatim excerpt, drop uncited sentences, prune orphan citations)"]
-    GROUND["Layer 4 - IGroundednessJudge (word-boundary NumberDurationVerifier + LLM judge in Infrastructure when config=Llm, drop ungrounded + prune orphan citations)"]
+    GROUND["Layer 4 - NumberDurationVerifier in AnswerComposer + IGroundednessJudge (LLM judge when config=Llm; outages fail closed)"]
 
     AUDIT["Write security audit event (skips search and LLM)"]
     FAIL["Fail Closed: answer = 'No approved policy found', citations = empty"]
@@ -211,4 +211,4 @@ flowchart TD
     GROUND -->|"all checks passed"| PASS
 ```
 
-> **Note:** Bulk Active-version re-indexing (`ReindexService`) is out of scope per C8; **blue-green re-indexing** for future chunker or embedding-model migrations is documented in `ADR-004`.
+> **Note:** Bulk Active-version re-indexing (`ReindexService`) is out of scope per C8; **blue-green re-indexing** and future **HNSW / IVFFlat vector index** tuning are documented in `ADR-004`.

@@ -7,10 +7,14 @@ using System.Text.RegularExpressions;
 using AuraMarket.Contracts;
 using AuraMarket.Infrastructure.Persistence;
 using AuraMarket.Ingestion.Abstractions;
+using AuraMarket.Retrieval.Abstractions;
+using AuraMarket.Retrieval.Models;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Npgsql;
 
 namespace AuraMarket.IntegrationTests;
@@ -222,6 +226,44 @@ public sealed partial class SmokeTests : IClassFixture<PostgresFixture>
             await using var dropCmd = new NpgsqlCommand($"DROP DATABASE IF EXISTS \"{tempDbName}\" WITH (FORCE);", adminConn);
             await dropCmd.ExecuteNonQueryAsync();
         }
+    }
+
+    [Fact]
+    public async Task QueryEndpoint_WhenExternalChatProviderThrowsOutage_Returns200FailClosedInsteadOf500()
+    {
+        using var outageFactory = _fixture.WithWebHostBuilder(builder =>
+        {
+            builder.ConfigureTestServices(services =>
+            {
+                services.Replace(ServiceDescriptor.Singleton<IChatProvider>(new ThrowingOutageChatProvider()));
+            });
+        });
+
+        using var outageClient = outageFactory.CreateClient();
+        using var req = new HttpRequestMessage(HttpMethod.Post, "/api/query");
+        req.Headers.Add(ProblemDetailsConstants.ActorRoleHeader, ActorRole.SupportAgent.ToString());
+        req.Headers.Add(ProblemDetailsConstants.ActorIdHeader, "agent.bob");
+        req.Content = new StringContent(
+            JsonSerializer.Serialize(new PolicyQueryRequest("Unopened electronics return policy?", "m_techzone"), JsonOptions),
+            Encoding.UTF8,
+            "application/json");
+
+        using var res = await outageClient.SendAsync(req);
+        Assert.Equal(HttpStatusCode.OK, res.StatusCode);
+
+        var payload = await res.Content.ReadFromJsonAsync<PolicyQueryResponse>(JsonOptions);
+        Assert.NotNull(payload);
+        Assert.Equal(ProblemDetailsConstants.NoApprovedPolicyAnswer, payload.Answer);
+        Assert.Empty(payload.Citations);
+    }
+
+    private sealed class ThrowingOutageChatProvider : IChatProvider
+    {
+        public Task<ChatDraft> GenerateDraftAsync(
+            string question,
+            IReadOnlyList<RetrievedChunk> guardedChunks,
+            CancellationToken ct = default) =>
+            Task.FromException<ChatDraft>(new HttpRequestException("Simulated upstream chat outage"));
     }
 
     private sealed class ConstantUnitEmbeddingProvider(float[] vector) : IEmbeddingProvider

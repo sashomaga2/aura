@@ -1,3 +1,5 @@
+using System.Net.Http;
+using System.Text.Json;
 using AuraMarket.Contracts;
 using AuraMarket.Infrastructure;
 using AuraMarket.Infrastructure.Providers;
@@ -10,6 +12,8 @@ using AuraMarket.Retrieval.Services;
 using AuraMarket.Retrieval.Verification;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Primitives;
 
 namespace AuraMarket.Retrieval.Tests;
@@ -186,6 +190,183 @@ public sealed class PolicyQueryServiceTests
         });
     }
 
+    [Fact]
+    public async Task DependencyInjection_WiresOutageWarningLogger_AndFailsClosed()
+    {
+        var config = new MapConfiguration(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:DefaultConnection"] = "Host=localhost;Port=5432;Database=auramarket;Username=u;Password=p",
+            ["Worker:Enabled"] = "false"
+        });
+
+        var activeVersionId = Guid.NewGuid();
+        var chunk = MakeChunk(activeVersionId, "Unopened electronics may be returned within 30 days.");
+        var recordingLoggerFactory = new RecordingLoggerFactory();
+
+        var services = new ServiceCollection();
+        services.AddSingleton<ILoggerFactory>(recordingLoggerFactory);
+        services.AddAuraMarketInfrastructure(config);
+        services.Replace(ServiceDescriptor.Scoped<IRetrievalRepository>(_ => new SpyRepo([chunk], [activeVersionId])));
+        services.Replace(ServiceDescriptor.Singleton<IQueryEmbedder>(_ => new SpyEmbedder()));
+        services.Replace(ServiceDescriptor.Singleton<IChatProvider>(_ =>
+            new ThrowingChatProvider(() => new HttpRequestException("Upstream chat offline"))));
+
+        using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var queryService = scope.ServiceProvider.GetRequiredService<PolicyQueryService>();
+
+        var response = await queryService.QueryAsync(
+            new PolicyQueryRequest("What is the return window?"),
+            "agent.bob",
+            "SupportAgent",
+            CancellationToken.None);
+
+        Assert.Equal(ProblemDetailsConstants.NoApprovedPolicyAnswer, response.Answer);
+        Assert.Empty(response.Citations);
+        Assert.Contains(
+            recordingLoggerFactory.Entries,
+            e => e.Level == LogLevel.Warning && e.Message.Contains("ChatProvider", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("http")]
+    [InlineData("timeout")]
+    [InlineData("task_canceled_timeout")]
+    [InlineData("invalid_op")]
+    [InlineData("json")]
+    public async Task QueryAsync_ExternalProviderOutages_FailClosedWithEmptyCitations(string failureKind)
+    {
+        var activeVersionId = Guid.NewGuid();
+        var chunk = MakeChunk(activeVersionId, "Unopened electronics may be returned within 30 days.");
+
+        // 1. InputGuard outage
+        var guardOutageSut = CreateSutWithOverrides(
+            inputGuard: new ThrowingInputGuard(() => CreateOutageException(failureKind)),
+            searchResults: [chunk],
+            activeVersionIds: [activeVersionId]);
+        var guardRes = await guardOutageSut.QueryAsync(
+            new PolicyQueryRequest("What is the return window?"),
+            "agent.bob",
+            "SupportAgent",
+            CancellationToken.None);
+        Assert.Equal(ProblemDetailsConstants.NoApprovedPolicyAnswer, guardRes.Answer);
+        Assert.Empty(guardRes.Citations);
+        Assert.Equal(SnapshotAt, guardRes.RetrievalSnapshotAt);
+
+        // 2. QueryEmbedder outage
+        var embedderOutageSut = CreateSutWithOverrides(
+            queryEmbedder: new ThrowingQueryEmbedder(() => CreateOutageException(failureKind)),
+            searchResults: [chunk],
+            activeVersionIds: [activeVersionId]);
+        var embedderRes = await embedderOutageSut.QueryAsync(
+            new PolicyQueryRequest("What is the return window?"),
+            "agent.bob",
+            "SupportAgent",
+            CancellationToken.None);
+        Assert.Equal(ProblemDetailsConstants.NoApprovedPolicyAnswer, embedderRes.Answer);
+        Assert.Empty(embedderRes.Citations);
+        Assert.Equal(SnapshotAt, embedderRes.RetrievalSnapshotAt);
+
+        // 3. ChatProvider outage
+        var chatOutageSut = CreateSutWithOverrides(
+            chatProvider: new ThrowingChatProvider(() => CreateOutageException(failureKind)),
+            searchResults: [chunk],
+            activeVersionIds: [activeVersionId]);
+        var chatRes = await chatOutageSut.QueryAsync(
+            new PolicyQueryRequest("What is the return window?"),
+            "agent.bob",
+            "SupportAgent",
+            CancellationToken.None);
+        Assert.Equal(ProblemDetailsConstants.NoApprovedPolicyAnswer, chatRes.Answer);
+        Assert.Empty(chatRes.Citations);
+        Assert.Equal(SnapshotAt, chatRes.RetrievalSnapshotAt);
+
+        // 4. GroundednessJudge outage
+        var judgeOutageSut = CreateSutWithOverrides(
+            groundednessJudge: new ThrowingJudge(() => CreateOutageException(failureKind)),
+            searchResults: [chunk],
+            activeVersionIds: [activeVersionId]);
+        var judgeRes = await judgeOutageSut.QueryAsync(
+            new PolicyQueryRequest("What is the return window?"),
+            "agent.bob",
+            "SupportAgent",
+            CancellationToken.None);
+        Assert.Equal(ProblemDetailsConstants.NoApprovedPolicyAnswer, judgeRes.Answer);
+        Assert.Empty(judgeRes.Citations);
+        Assert.Equal(SnapshotAt, judgeRes.RetrievalSnapshotAt);
+    }
+
+    [Fact]
+    public async Task QueryAsync_CallerCancellation_PropagatesOperationCanceledException()
+    {
+        var activeVersionId = Guid.NewGuid();
+        var chunk = MakeChunk(activeVersionId, "Unopened electronics may be returned within 30 days.");
+        using var cts = new CancellationTokenSource();
+        await cts.CancelAsync();
+
+        var guardCancelSut = CreateSutWithOverrides(
+            inputGuard: new ThrowingInputGuard(() => new OperationCanceledException(cts.Token)),
+            searchResults: [chunk],
+            activeVersionIds: [activeVersionId]);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            guardCancelSut.QueryAsync(new PolicyQueryRequest("Return window?"), "agent.bob", "SupportAgent", cts.Token));
+
+        var embedderCancelSut = CreateSutWithOverrides(
+            queryEmbedder: new ThrowingQueryEmbedder(() => new TaskCanceledException("Caller canceled", null, cts.Token)),
+            searchResults: [chunk],
+            activeVersionIds: [activeVersionId]);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            embedderCancelSut.QueryAsync(new PolicyQueryRequest("Return window?"), "agent.bob", "SupportAgent", cts.Token));
+
+        var chatCancelSut = CreateSutWithOverrides(
+            chatProvider: new ThrowingChatProvider(() => new OperationCanceledException(cts.Token)),
+            searchResults: [chunk],
+            activeVersionIds: [activeVersionId]);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            chatCancelSut.QueryAsync(new PolicyQueryRequest("Return window?"), "agent.bob", "SupportAgent", cts.Token));
+
+        var judgeCancelSut = CreateSutWithOverrides(
+            groundednessJudge: new ThrowingJudge(() => new OperationCanceledException(cts.Token)),
+            searchResults: [chunk],
+            activeVersionIds: [activeVersionId]);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            judgeCancelSut.QueryAsync(new PolicyQueryRequest("Return window?"), "agent.bob", "SupportAgent", cts.Token));
+    }
+
+    private static Exception CreateOutageException(string kind) =>
+        kind switch
+        {
+            "http" => new HttpRequestException("Upstream provider unavailable"),
+            "timeout" => new TimeoutException("Provider timed out"),
+            "task_canceled_timeout" => new TaskCanceledException("HttpClient internal timeout"),
+            "invalid_op" => new InvalidOperationException("Malformed provider response"),
+            "json" => new JsonException("Malformed provider JSON"),
+            _ => throw new ArgumentOutOfRangeException(nameof(kind))
+        };
+
+    private static PolicyQueryService CreateSutWithOverrides(
+        IInputGuard? inputGuard = null,
+        IQueryEmbedder? queryEmbedder = null,
+        IChatProvider? chatProvider = null,
+        IGroundednessJudge? groundednessJudge = null,
+        IReadOnlyList<RetrievedChunk>? searchResults = null,
+        IEnumerable<Guid>? activeVersionIds = null)
+    {
+        var repo = new SpyRepo(searchResults ?? [], activeVersionIds ?? []);
+        var audit = new SpyAuditLogger();
+        var chat = chatProvider ?? new ExtractiveMockChatProvider();
+        var judge = groundednessJudge ?? new DeterministicPassThroughFakeJudge();
+
+        return new PolicyQueryService(
+            inputGuard ?? new DeterministicPatternInputGuard(),
+            audit,
+            queryEmbedder ?? new SpyEmbedder(),
+            repo,
+            new ActiveVersionGuard(repo),
+            new AnswerComposer(chat, new CitationVerifier(), judge),
+            new FixedClock(SnapshotAt));
+    }
+
     private static PolicyQueryService CreateSut(
         out SpyEmbedder embedder,
         out SpyRepo repo,
@@ -329,6 +510,36 @@ public sealed class PolicyQueryServiceTests
         }
     }
 
+    private sealed class ThrowingInputGuard(Func<Exception> exceptionFactory) : IInputGuard
+    {
+        public Task<InputGuardResult> CheckQuestionAsync(string question, CancellationToken ct = default) =>
+            Task.FromException<InputGuardResult>(exceptionFactory());
+    }
+
+    private sealed class ThrowingQueryEmbedder(Func<Exception> exceptionFactory) : IQueryEmbedder
+    {
+        public Task<float[]> EmbedQueryAsync(string question, CancellationToken ct = default) =>
+            Task.FromException<float[]>(exceptionFactory());
+    }
+
+    private sealed class ThrowingChatProvider(Func<Exception> exceptionFactory) : IChatProvider
+    {
+        public Task<ChatDraft> GenerateDraftAsync(
+            string question,
+            IReadOnlyList<RetrievedChunk> guardedChunks,
+            CancellationToken ct = default) =>
+            Task.FromException<ChatDraft>(exceptionFactory());
+    }
+
+    private sealed class ThrowingJudge(Func<Exception> exceptionFactory) : IGroundednessJudge
+    {
+        public Task<bool> IsEntailedAsync(
+            string sentence,
+            IReadOnlyList<string> citedChunkTexts,
+            CancellationToken ct = default) =>
+            Task.FromException<bool>(exceptionFactory());
+    }
+
     private sealed class MapConfiguration(IDictionary<string, string?> values) : IConfiguration
     {
         public string? this[string key]
@@ -376,6 +587,34 @@ public sealed class PolicyQueryServiceTests
         {
             public static readonly NoopDisposable Instance = new();
             public void Dispose() { }
+        }
+    }
+
+    private sealed class RecordingLoggerFactory : ILoggerFactory
+    {
+        public List<(LogLevel Level, string Message, Exception? Exception)> Entries { get; } = [];
+
+        public void AddProvider(ILoggerProvider provider) { }
+
+        public ILogger CreateLogger(string categoryName) => new RecordingLogger(Entries);
+
+        public void Dispose() { }
+
+        private sealed class RecordingLogger(List<(LogLevel Level, string Message, Exception? Exception)> entries)
+            : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(
+                LogLevel logLevel,
+                EventId eventId,
+                TState state,
+                Exception? exception,
+                Func<TState, Exception?, string> formatter)
+            {
+                entries.Add((logLevel, formatter(state, exception), exception));
+            }
         }
     }
 }

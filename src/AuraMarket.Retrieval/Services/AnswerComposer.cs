@@ -7,17 +7,19 @@ namespace AuraMarket.Retrieval.Services;
 
 /// <summary>
 /// Defense-in-depth answer composer executing Layer 3a (citation ref + verbatim excerpt),
-/// Layer 3b (sentence citation coverage), Layer 3c (groundedness + number/duration check),
-/// orphan citation pruning, and fail-closed fallback.
+/// Layer 3b (sentence citation coverage), Layer 3c (number/duration check + groundedness judge),
+/// orphan citation pruning, and fail-closed fallback on unverified content or provider outages.
 /// </summary>
 public sealed class AnswerComposer(
     IChatProvider chatProvider,
     CitationVerifier citationVerifier,
-    IGroundednessJudge groundednessJudge)
+    IGroundednessJudge groundednessJudge,
+    Action<string, Exception>? onProviderOutage = null)
 {
     private readonly IChatProvider _chatProvider = chatProvider ?? throw new ArgumentNullException(nameof(chatProvider));
     private readonly CitationVerifier _citationVerifier = citationVerifier ?? throw new ArgumentNullException(nameof(citationVerifier));
     private readonly IGroundednessJudge _groundednessJudge = groundednessJudge ?? throw new ArgumentNullException(nameof(groundednessJudge));
+    private readonly Action<string, Exception>? _onProviderOutage = onProviderOutage;
 
     public async Task<PolicyQueryResponse> ComposeAsync(
         string question,
@@ -33,7 +35,17 @@ public sealed class AnswerComposer(
             return FailClosed(snapshotAt);
         }
 
-        var draft = await _chatProvider.GenerateDraftAsync(question, guardedChunks, ct);
+        ChatDraft draft;
+        try
+        {
+            draft = await _chatProvider.GenerateDraftAsync(question, guardedChunks, ct);
+        }
+        catch (Exception ex) when (ProviderOutageGuard.IsProviderOutageException(ex, ct))
+        {
+            _onProviderOutage?.Invoke("ChatProvider", ex);
+            return FailClosed(snapshotAt);
+        }
+
         var verified = _citationVerifier.VerifyAndFilter(draft, guardedChunks);
         if (verified.Sentences.Count == 0 || verified.Citations.Count == 0)
         {
@@ -55,7 +67,23 @@ public sealed class AnswerComposer(
                 continue;
             }
 
-            if (await _groundednessJudge.IsEntailedAsync(sentence.Text, citedChunkTexts, ct))
+            if (!NumberDurationVerifier.AllNumbersAppearInChunks(sentence.Text, citedChunkTexts))
+            {
+                continue;
+            }
+
+            bool isEntailed;
+            try
+            {
+                isEntailed = await _groundednessJudge.IsEntailedAsync(sentence.Text, citedChunkTexts, ct);
+            }
+            catch (Exception ex) when (ProviderOutageGuard.IsProviderOutageException(ex, ct))
+            {
+                _onProviderOutage?.Invoke("GroundednessJudge", ex);
+                return FailClosed(snapshotAt);
+            }
+
+            if (isEntailed)
             {
                 survivingSentences.Add(sentence);
                 foreach (var r in sentence.CitationRefs)
