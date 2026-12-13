@@ -20,6 +20,9 @@ public sealed class PromptShieldsOptions
 /// </summary>
 public sealed class PromptShieldsPolicyScanner : IPolicyContentScanner
 {
+    public const int MaxDocumentsPerRequest = 5;
+    public const int MaxTotalCharactersPerRequest = 10_000;
+
     private readonly HttpClient _httpClient;
     private readonly PromptShieldsOptions _options;
     private readonly Uri _requestUri;
@@ -64,39 +67,107 @@ public sealed class PromptShieldsPolicyScanner : IPolicyContentScanner
             return new ScanResult(IsFlagged: false);
         }
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, _requestUri);
-        request.Headers.Add("Ocp-Apim-Subscription-Key", _options.ApiKey);
-        request.Content = JsonContent.Create(new PromptShieldRequest(string.Empty, chunks));
-
-        using var response = await _httpClient.SendAsync(request, ct);
-        response.EnsureSuccessStatusCode();
-
-        await using var stream = await response.Content.ReadAsStreamAsync(ct);
-        var payload = await JsonSerializer.DeserializeAsync<PromptShieldResponse>(stream, cancellationToken: ct)
-            ?? throw new InvalidOperationException("Prompt Shields returned an empty response body.");
-
-        if (payload.DocumentsAnalysis is not null)
+        var batches = BuildBatches(chunks);
+        foreach (var batch in batches)
         {
-            for (var i = 0; i < payload.DocumentsAnalysis.Count; i++)
+            ct.ThrowIfCancellationRequested();
+
+            var documents = new string[batch.Count];
+            for (var i = 0; i < batch.Count; i++)
             {
-                if (payload.DocumentsAnalysis[i].AttackDetected)
+                documents[i] = batch[i].Segment;
+            }
+
+            using var request = new HttpRequestMessage(HttpMethod.Post, _requestUri);
+            request.Headers.Add("Ocp-Apim-Subscription-Key", _options.ApiKey);
+            request.Content = JsonContent.Create(new PromptShieldRequest(string.Empty, documents));
+
+            using var response = await _httpClient.SendAsync(request, ct);
+            response.EnsureSuccessStatusCode();
+
+            await using var stream = await response.Content.ReadAsStreamAsync(ct);
+            var payload = await JsonSerializer.DeserializeAsync<PromptShieldResponse>(stream, cancellationToken: ct)
+                ?? throw new InvalidOperationException("Prompt Shields returned an empty response body.");
+
+            if (payload.DocumentsAnalysis is not null)
+            {
+                for (var i = 0; i < payload.DocumentsAnalysis.Count; i++)
                 {
-                    return new ScanResult(
-                        IsFlagged: true,
-                        Reason: $"Prompt Shields detected indirect prompt injection in chunk {i + 1}.");
+                    if (payload.DocumentsAnalysis[i].AttackDetected)
+                    {
+                        var originalChunkNumber = i < batch.Count
+                            ? batch[i].OriginalChunkNumber
+                            : batch[^1].OriginalChunkNumber;
+
+                        return new ScanResult(
+                            IsFlagged: true,
+                            Reason: $"Prompt Shields detected indirect prompt injection in chunk {originalChunkNumber}.");
+                    }
                 }
             }
-        }
 
-        if (payload.UserPromptAnalysis?.AttackDetected == true)
-        {
-            return new ScanResult(
-                IsFlagged: true,
-                Reason: "Prompt Shields detected prompt injection in policy content.");
+            if (payload.UserPromptAnalysis?.AttackDetected == true)
+            {
+                return new ScanResult(
+                    IsFlagged: true,
+                    Reason: "Prompt Shields detected prompt injection in policy content.");
+            }
         }
 
         return new ScanResult(IsFlagged: false);
     }
+
+    private static List<List<ChunkSegment>> BuildBatches(IReadOnlyList<string> chunks)
+    {
+        var segments = new List<ChunkSegment>(chunks.Count);
+        for (var i = 0; i < chunks.Count; i++)
+        {
+            var chunk = chunks[i] ?? throw new ArgumentNullException(nameof(chunks), $"Chunk at index {i} is null.");
+            var chunkNumber = i + 1;
+
+            if (chunk.Length <= MaxTotalCharactersPerRequest)
+            {
+                segments.Add(new ChunkSegment(chunkNumber, chunk));
+                continue;
+            }
+
+            for (var offset = 0; offset < chunk.Length; offset += MaxTotalCharactersPerRequest)
+            {
+                var sliceLength = Math.Min(MaxTotalCharactersPerRequest, chunk.Length - offset);
+                segments.Add(new ChunkSegment(chunkNumber, chunk.Substring(offset, sliceLength)));
+            }
+        }
+
+        var batches = new List<List<ChunkSegment>>();
+        var currentBatch = new List<ChunkSegment>(MaxDocumentsPerRequest);
+        var currentChars = 0;
+
+        foreach (var segment in segments)
+        {
+            var wouldExceedCount = currentBatch.Count >= MaxDocumentsPerRequest;
+            var wouldExceedChars = currentBatch.Count > 0 &&
+                                   currentChars + segment.Segment.Length > MaxTotalCharactersPerRequest;
+
+            if (wouldExceedCount || wouldExceedChars)
+            {
+                batches.Add(currentBatch);
+                currentBatch = new List<ChunkSegment>(MaxDocumentsPerRequest);
+                currentChars = 0;
+            }
+
+            currentBatch.Add(segment);
+            currentChars += segment.Segment.Length;
+        }
+
+        if (currentBatch.Count > 0)
+        {
+            batches.Add(currentBatch);
+        }
+
+        return batches;
+    }
+
+    private readonly record struct ChunkSegment(int OriginalChunkNumber, string Segment);
 
     private sealed record PromptShieldRequest(
         [property: JsonPropertyName("userPrompt")] string UserPrompt,

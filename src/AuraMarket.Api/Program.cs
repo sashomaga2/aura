@@ -3,6 +3,7 @@ using AuraMarket.Api.Endpoints;
 using AuraMarket.Api.Middleware;
 using AuraMarket.Infrastructure;
 using AuraMarket.Infrastructure.Persistence;
+using AuraMarket.Ingestion.Abstractions;
 using Microsoft.EntityFrameworkCore;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -34,8 +35,9 @@ if (app.Environment.IsDevelopment() ||
 {
     using var scope = app.Services.CreateScope();
     var db = scope.ServiceProvider.GetRequiredService<AuraMarketDbContext>();
+    var embeddingProvider = scope.ServiceProvider.GetRequiredService<IEmbeddingProvider>();
     await db.Database.MigrateAsync();
-    await SeedData.SeedAsync(db);
+    await SeedData.SeedAsync(db, embeddingProvider);
 }
 
 app.MapGet("/health", async (AuraMarketDbContext db, CancellationToken ct) =>

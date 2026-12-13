@@ -131,29 +131,33 @@ public sealed class IndexingWorker : BackgroundService
         using var scope = _scopeFactory.CreateScope();
         var repository = scope.ServiceProvider.GetRequiredService<IIngestionRepository>();
 
-        var batch = await repository.ClaimNextOutboxBatchAsync(
-            _options.BatchSize,
-            _options.LeaseDuration,
-            ct);
-
-        if (batch.Count == 0)
+        var processed = 0;
+        for (var i = 0; i < _options.BatchSize; i++)
         {
-            return 0;
+            var item = await repository.ClaimNextOutboxItemAsync(_options.LeaseDuration, ct);
+            if (item is null)
+            {
+                break;
+            }
+
+            processed++;
+            var retriedWithZeroBackoff = await ProcessOutboxItemAsync(repository, item, ct);
+            if (retriedWithZeroBackoff)
+            {
+                break;
+            }
         }
 
-        foreach (var item in batch)
-        {
-            await ProcessOutboxItemAsync(repository, item, ct);
-        }
-
-        return batch.Count;
+        return processed;
     }
 
-    private async Task ProcessOutboxItemAsync(
+    private async Task<bool> ProcessOutboxItemAsync(
         IIngestionRepository repository,
         ClaimedOutboxItem item,
         CancellationToken ct)
     {
+        var phase = IndexingPhase.General;
+
         try
         {
             if (!string.Equals(item.EventType, OutboxEventTypes.VersionApproved, StringComparison.Ordinal))
@@ -162,8 +166,8 @@ public sealed class IndexingWorker : BackgroundService
                     "Skipping unknown outbox event type '{EventType}' for outbox {OutboxId}.",
                     item.EventType,
                     item.OutboxId);
-                await repository.MarkOutboxProcessedAsync(item.OutboxId, ct);
-                return;
+                await repository.MarkOutboxProcessedAsync(item.OutboxId, item.LeaseToken, ct);
+                return false;
             }
 
             var version = await repository.GetVersionForIndexingAsync(item.VersionId, ct);
@@ -173,8 +177,8 @@ public sealed class IndexingWorker : BackgroundService
                     "Version {VersionId} for outbox {OutboxId} was not found; marking outbox processed.",
                     item.VersionId,
                     item.OutboxId);
-                await repository.MarkOutboxProcessedAsync(item.OutboxId, ct);
-                return;
+                await repository.MarkOutboxProcessedAsync(item.OutboxId, item.LeaseToken, ct);
+                return false;
             }
 
             if (version.State != PolicyState.ApprovedIndexing || version.ApprovedAt is null)
@@ -185,8 +189,8 @@ public sealed class IndexingWorker : BackgroundService
                     version.State,
                     version.ApprovedAt,
                     item.OutboxId);
-                await repository.MarkOutboxProcessedAsync(item.OutboxId, ct);
-                return;
+                await repository.MarkOutboxProcessedAsync(item.OutboxId, item.LeaseToken, ct);
+                return false;
             }
 
             var slices = _chunker.Chunk(version.Content);
@@ -195,45 +199,47 @@ public sealed class IndexingWorker : BackgroundService
                 await repository.MarkOutboxFailedOrDeadLetterAsync(
                     item.OutboxId,
                     item.VersionId,
-                    "Policy content produced zero chunks.",
+                    item.LeaseToken,
+                    "EmptyPolicyContent",
                     TimeSpan.Zero,
                     _options.MaxAttempts,
                     forceDeadLetter: true,
                     ct);
-                return;
+                return false;
             }
 
+            phase = IndexingPhase.Scanning;
             var chunkTexts = slices.Select(s => s.Content).ToList();
             var scanResult = await _contentScanner.ScanChunksAsync(chunkTexts, ct);
             if (scanResult.IsFlagged)
             {
-                var reason = string.IsNullOrWhiteSpace(scanResult.Reason)
-                    ? "Policy content flagged by indirect prompt-injection scanner."
-                    : scanResult.Reason.Trim();
+                var safeError = FormatScannerRejection(scanResult.Reason);
 
                 _logger.LogWarning(
                     "Policy version {VersionId} flagged by content scanner: {Reason}",
                     version.VersionId,
-                    reason);
+                    scanResult.Reason);
 
                 await repository.MarkOutboxFailedOrDeadLetterAsync(
                     item.OutboxId,
                     item.VersionId,
-                    reason,
+                    item.LeaseToken,
+                    safeError,
                     TimeSpan.Zero,
                     _options.MaxAttempts,
                     forceDeadLetter: true,
                     ct);
-                return;
+                return false;
             }
 
+            phase = IndexingPhase.Embedding;
             var chunks = new List<PolicyChunk>(slices.Count);
             foreach (var slice in slices)
             {
                 var embedding = await _embeddingProvider.EmbedAsync(slice.Content, ct);
                 if (embedding is null || embedding.Length != _options.EmbeddingDimensions)
                 {
-                    throw new InvalidOperationException(
+                    throw new EmbeddingDimensionMismatchException(
                         $"Embedding provider returned {embedding?.Length ?? 0} dimensions, expected {_options.EmbeddingDimensions}.");
                 }
 
@@ -247,18 +253,33 @@ public sealed class IndexingWorker : BackgroundService
                 });
             }
 
+            phase = IndexingPhase.Persistence;
             var outcome = await repository.ReplaceChunksAndActivateTransactionAsync(
                 version.VersionId,
                 item.OutboxId,
+                item.LeaseToken,
                 chunks,
                 ct);
 
-            _logger.LogInformation(
-                "Processed outbox {OutboxId} for version {VersionId} with outcome {Outcome} ({ChunkCount} chunks).",
-                item.OutboxId,
-                version.VersionId,
-                outcome,
-                chunks.Count);
+            if (outcome == ActivationOutcome.LeaseLost)
+            {
+                _logger.LogWarning(
+                    "Lost lease {LeaseToken} for outbox {OutboxId}, version {VersionId} before activation.",
+                    item.LeaseToken,
+                    item.OutboxId,
+                    version.VersionId);
+            }
+            else
+            {
+                _logger.LogInformation(
+                    "Processed outbox {OutboxId} for version {VersionId} with outcome {Outcome} ({ChunkCount} chunks).",
+                    item.OutboxId,
+                    version.VersionId,
+                    outcome,
+                    chunks.Count);
+            }
+
+            return false;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -268,21 +289,24 @@ public sealed class IndexingWorker : BackgroundService
         {
             var nextAttempt = item.Attempts + 1;
             var backoff = _options.ComputeBackoff(nextAttempt);
+            var errorCategory = ClassifyFailureCategory(phase, ex, ct);
 
             _logger.LogWarning(
                 ex,
-                "Indexing failed for outbox {OutboxId}, version {VersionId} on attempt {Attempt}/{MaxAttempts}.",
+                "Indexing failed for outbox {OutboxId}, version {VersionId} on attempt {Attempt}/{MaxAttempts} (category={Category}).",
                 item.OutboxId,
                 item.VersionId,
                 nextAttempt,
-                _options.MaxAttempts);
+                _options.MaxAttempts,
+                errorCategory);
 
             try
             {
                 await repository.MarkOutboxFailedOrDeadLetterAsync(
                     item.OutboxId,
                     item.VersionId,
-                    ex.Message,
+                    item.LeaseToken,
+                    errorCategory,
                     backoff,
                     _options.MaxAttempts,
                     forceDeadLetter: false,
@@ -296,6 +320,69 @@ public sealed class IndexingWorker : BackgroundService
                     item.OutboxId,
                     item.VersionId);
             }
+
+            return nextAttempt < _options.MaxAttempts && backoff <= TimeSpan.Zero;
         }
     }
+
+    private static string FormatScannerRejection(string? rawReason)
+    {
+        const string defaultReason = "Indirect prompt injection detected.";
+        if (string.IsNullOrWhiteSpace(rawReason))
+        {
+            return $"ScannerRejected: {defaultReason}";
+        }
+
+        var singleLine = rawReason
+            .Replace('\r', ' ')
+            .Replace('\n', ' ')
+            .Trim();
+
+        if (singleLine.Contains("://", StringComparison.Ordinal) ||
+            singleLine.Contains("localhost", StringComparison.OrdinalIgnoreCase) ||
+            singleLine.Length > 256)
+        {
+            return $"ScannerRejected: {defaultReason}";
+        }
+
+        return $"ScannerRejected: {singleLine}";
+    }
+
+    private static string ClassifyFailureCategory(
+        IndexingPhase phase,
+        Exception ex,
+        CancellationToken workerCt)
+    {
+        if (ex is EmbeddingDimensionMismatchException)
+        {
+            return "EmbeddingDimensionMismatch";
+        }
+
+        if (ex is TimeoutException || (ex is OperationCanceledException && !workerCt.IsCancellationRequested))
+        {
+            return phase switch
+            {
+                IndexingPhase.Scanning => "ScannerTimeout",
+                IndexingPhase.Embedding => "EmbeddingTimeout",
+                _ => "IndexingError"
+            };
+        }
+
+        return phase switch
+        {
+            IndexingPhase.Scanning => "ScannerProviderError",
+            IndexingPhase.Embedding => "EmbeddingProviderError",
+            _ => "IndexingError"
+        };
+    }
+
+    private enum IndexingPhase
+    {
+        General,
+        Scanning,
+        Embedding,
+        Persistence
+    }
+
+    private sealed class EmbeddingDimensionMismatchException(string message) : Exception(message);
 }

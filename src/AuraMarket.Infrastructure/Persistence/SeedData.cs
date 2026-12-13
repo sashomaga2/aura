@@ -1,17 +1,19 @@
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.RegularExpressions;
 using AuraMarket.Contracts;
 using AuraMarket.Governance.Entities;
+using AuraMarket.Ingestion.Abstractions;
 using AuraMarket.Ingestion.Chunking;
+using AuraMarket.Ingestion.Embedding;
 using AuraMarket.Ingestion.Entities;
 using Microsoft.EntityFrameworkCore;
 using Pgvector;
 
 namespace AuraMarket.Infrastructure.Persistence;
 
-public static partial class SeedData
+public static class SeedData
 {
+    public const int DefaultEmbeddingDimensions = DeterministicHashEmbeddingProvider.DefaultDimensions;
     public static readonly string[] SeededMerchants = ["m_techzone", "m_homestyle", "m_urbanwear"];
     private static readonly MarkdownPolicyChunker PolicyChunker = new();
 
@@ -83,8 +85,12 @@ public static partial class SeedData
                 "# UrbanWear Dispatch Guidelines\n\nOrders placed before 2 PM local warehouse time ship the same business day with tracked ground delivery.")
     ];
 
-    public static async Task SeedAsync(AuraMarketDbContext db, CancellationToken ct = default)
+    public static async Task SeedAsync(
+        AuraMarketDbContext db,
+        IEmbeddingProvider? embeddingProvider = null,
+        CancellationToken ct = default)
     {
+        var embedder = embeddingProvider ?? new DeterministicHashEmbeddingProvider(DefaultEmbeddingDimensions);
         var isPostgres = db.Database.ProviderName?.Contains("Npgsql", StringComparison.OrdinalIgnoreCase) == true;
         await using var tx = isPostgres ? await db.Database.BeginTransactionAsync(ct) : null;
 
@@ -155,6 +161,8 @@ public static partial class SeedData
                 AddAudit(db, policyId, v1Id, "system.worker", "System", "Activated", PolicyState.ApprovedIndexing, PolicyState.Active, null, v1ActivatedAt);
                 AddAudit(db, policyId, v1Id, "system.worker", "System", "Superseded", PolicyState.Active, PolicyState.Superseded, "Superseded by newer version", now.AddHours(-1));
 
+                await SeedVersionChunksAsync(db, embedder, v1Id, spec.SupersededContent, v1ActivatedAt, ct);
+
                 versionNo++;
             }
 
@@ -181,20 +189,7 @@ public static partial class SeedData
             AddAudit(db, policyId, activeVersionId, approver, "ComplianceOfficer", "Approved", PolicyState.InReview, PolicyState.ApprovedIndexing, "Verified compliance terms", activeApprovedAt);
             AddAudit(db, policyId, activeVersionId, "system.worker", "System", "Activated", PolicyState.ApprovedIndexing, PolicyState.Active, null, activeActivatedAt);
 
-            var paragraphs = SplitChunks(spec.ActiveContent);
-            for (var i = 0; i < paragraphs.Count; i++)
-            {
-                var chunkText = paragraphs[i];
-                db.PolicyChunks.Add(new PolicyChunk
-                {
-                    Id = DeterministicGuid($"chunk:{activeVersionId}:{i + 1}"),
-                    VersionId = activeVersionId,
-                    ChunkNo = i + 1,
-                    Content = chunkText,
-                    Embedding = ComputeDeterministicEmbedding(chunkText),
-                    CreatedAt = activeActivatedAt
-                });
-            }
+            await SeedVersionChunksAsync(db, embedder, activeVersionId, spec.ActiveContent, activeActivatedAt, ct);
 
             versionNo++;
 
@@ -254,43 +249,44 @@ public static partial class SeedData
         });
     }
 
+    private static async Task SeedVersionChunksAsync(
+        AuraMarketDbContext db,
+        IEmbeddingProvider embedder,
+        Guid versionId,
+        string content,
+        DateTimeOffset createdAt,
+        CancellationToken ct)
+    {
+        var paragraphs = SplitChunks(content);
+        for (var i = 0; i < paragraphs.Count; i++)
+        {
+            var chunkText = paragraphs[i];
+            var vec = await embedder.EmbedAsync(chunkText, ct);
+            if (vec is null || vec.Length != DefaultEmbeddingDimensions)
+            {
+                throw new InvalidOperationException(
+                    $"Embedding provider returned {vec?.Length ?? 0} dimensions during seeding, expected {DefaultEmbeddingDimensions}.");
+            }
+
+            db.PolicyChunks.Add(new PolicyChunk
+            {
+                Id = DeterministicGuid($"chunk:{versionId}:{i + 1}"),
+                VersionId = versionId,
+                ChunkNo = i + 1,
+                Content = chunkText,
+                Embedding = new Vector(vec),
+                CreatedAt = createdAt
+            });
+        }
+    }
+
     private static List<string> SplitChunks(string markdown) =>
         PolicyChunker.Chunk(markdown)
             .Select(slice => slice.Content)
             .ToList();
 
-    public static Vector ComputeDeterministicEmbedding(string text, int dimensions = 384)
-    {
-        var values = new float[dimensions];
-        foreach (Match match in TokenRegex().Matches(text.ToLowerInvariant()))
-        {
-            var token = match.Value;
-            var hash = SHA256.HashData(Encoding.UTF8.GetBytes(token));
-            var index = (int)(BitConverter.ToUInt32(hash, 0) % (uint)dimensions);
-            var sign = (hash[4] & 1) == 0 ? 1f : -1f;
-            values[index] += sign;
-        }
-
-        double normSq = 0;
-        for (var i = 0; i < dimensions; i++)
-        {
-            normSq += values[i] * values[i];
-        }
-
-        if (normSq == 0)
-        {
-            values[0] = 1f;
-            return new Vector(values);
-        }
-
-        var norm = (float)Math.Sqrt(normSq);
-        for (var i = 0; i < dimensions; i++)
-        {
-            values[i] /= norm;
-        }
-
-        return new Vector(values);
-    }
+    public static Vector ComputeDeterministicEmbedding(string text, int dimensions = DefaultEmbeddingDimensions) =>
+        new(DeterministicHashEmbeddingProvider.ComputeVector(text, dimensions));
 
     private static Guid DeterministicGuid(string key)
     {
@@ -299,7 +295,4 @@ public static partial class SeedData
         hash.AsSpan(0, 16).CopyTo(bytes);
         return new Guid(bytes);
     }
-
-    [GeneratedRegex(@"[a-z0-9\-]+")]
-    private static partial Regex TokenRegex();
 }

@@ -6,6 +6,7 @@ using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using AuraMarket.Contracts;
 using AuraMarket.Infrastructure.Persistence;
+using AuraMarket.Ingestion.Abstractions;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
@@ -160,6 +161,78 @@ public sealed partial class SmokeTests : IClassFixture<PostgresFixture>
             await terminateCmd.ExecuteNonQueryAsync();
             await using var dropCmd = new NpgsqlCommand($"DROP DATABASE IF EXISTS \"{tempDbName}\";", adminConn);
             await dropCmd.ExecuteNonQueryAsync();
+        }
+    }
+
+    [Fact]
+    public async Task SeedData_UsesInjectedEmbeddingProvider_ForAllSeededChunks()
+    {
+        var tempDbName = $"auramarket_seed_test_{Guid.NewGuid():N}";
+        var adminCsb = new NpgsqlConnectionStringBuilder(_fixture.ConnectionString) { Database = "postgres" };
+        var tempCsb = new NpgsqlConnectionStringBuilder(_fixture.ConnectionString) { Database = tempDbName };
+
+        await using (var adminConn = new NpgsqlConnection(adminCsb.ConnectionString))
+        {
+            await adminConn.OpenAsync();
+            await using var createCmd = new NpgsqlCommand($"CREATE DATABASE \"{tempDbName}\";", adminConn);
+            await createCmd.ExecuteNonQueryAsync();
+        }
+
+        try
+        {
+            var options = new DbContextOptionsBuilder<AuraMarketDbContext>()
+                .UseNpgsql(tempCsb.ConnectionString, npgsql => npgsql.UseVector())
+                .Options;
+
+            var constantVector = new float[384];
+            constantVector[2] = 1f;
+            var stubEmbedder = new ConstantUnitEmbeddingProvider(constantVector);
+
+            await using (var db = new AuraMarketDbContext(options))
+            {
+                await db.Database.MigrateAsync();
+                await SeedData.SeedAsync(db, stubEmbedder);
+
+                Assert.True(stubEmbedder.CallCount > 0);
+                var chunks = await db.PolicyChunks.AsNoTracking().ToListAsync();
+                Assert.NotEmpty(chunks);
+                Assert.Equal(chunks.Count, stubEmbedder.CallCount);
+
+                Assert.All(chunks, chunk =>
+                {
+                    var actual = chunk.Embedding.ToArray();
+                    Assert.Equal(constantVector.Length, actual.Length);
+                    for (var i = 0; i < constantVector.Length; i++)
+                    {
+                        Assert.Equal(constantVector[i], actual[i], precision: 6);
+                    }
+                });
+
+                // Second invocation is idempotent and does not re-embed
+                var callsAfterFirstSeed = stubEmbedder.CallCount;
+                await SeedData.SeedAsync(db, stubEmbedder);
+                Assert.Equal(callsAfterFirstSeed, stubEmbedder.CallCount);
+            }
+        }
+        finally
+        {
+            NpgsqlConnection.ClearAllPools();
+            await using var adminConn = new NpgsqlConnection(adminCsb.ConnectionString);
+            await adminConn.OpenAsync();
+            await using var dropCmd = new NpgsqlCommand($"DROP DATABASE IF EXISTS \"{tempDbName}\" WITH (FORCE);", adminConn);
+            await dropCmd.ExecuteNonQueryAsync();
+        }
+    }
+
+    private sealed class ConstantUnitEmbeddingProvider(float[] vector) : IEmbeddingProvider
+    {
+        private int _callCount;
+        public int CallCount => _callCount;
+
+        public Task<float[]> EmbedAsync(string text, CancellationToken ct = default)
+        {
+            Interlocked.Increment(ref _callCount);
+            return Task.FromResult((float[])vector.Clone());
         }
     }
 

@@ -12,7 +12,8 @@ public sealed record ClaimedOutboxItem(
     Guid VersionId,
     string PayloadJson,
     int Attempts,
-    DateTimeOffset CreatedAt);
+    DateTimeOffset CreatedAt,
+    Guid LeaseToken);
 
 /// <summary>
 /// Minimal version projection read before generating embeddings.
@@ -31,7 +32,9 @@ public enum ActivationOutcome
 {
     Activated,
     AlreadyActive,
-    SkippedNonApproved
+    SkippedNonApproved,
+    AlreadyProcessed,
+    LeaseLost
 }
 
 /// <summary>
@@ -39,8 +42,7 @@ public enum ActivationOutcome
 /// </summary>
 public interface IIngestionRepository
 {
-    Task<IReadOnlyList<ClaimedOutboxItem>> ClaimNextOutboxBatchAsync(
-        int batchSize,
+    Task<ClaimedOutboxItem?> ClaimNextOutboxItemAsync(
         TimeSpan lease,
         CancellationToken ct = default);
 
@@ -51,16 +53,19 @@ public interface IIngestionRepository
     Task<ActivationOutcome> ReplaceChunksAndActivateTransactionAsync(
         Guid versionId,
         Guid outboxId,
+        Guid leaseToken,
         IReadOnlyList<PolicyChunk> chunks,
         CancellationToken ct = default);
 
     Task MarkOutboxProcessedAsync(
         Guid outboxId,
+        Guid leaseToken,
         CancellationToken ct = default);
 
     Task MarkOutboxFailedOrDeadLetterAsync(
         Guid outboxId,
         Guid versionId,
+        Guid leaseToken,
         string error,
         TimeSpan backoff,
         int maxAttempts,

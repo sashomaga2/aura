@@ -397,7 +397,8 @@ public sealed class IngestionWorkerTests : IClassFixture<PostgresFixture>
             Assert.Equal(1, outbox.Attempts);
             Assert.Null(outbox.ProcessedAt);
             Assert.Null(outbox.LockedUntil);
-            Assert.Contains("Simulated embedding crash", outbox.LastError);
+            Assert.Equal("EmbeddingProviderError", outbox.LastError);
+            Assert.DoesNotContain("Simulated embedding crash", outbox.LastError, StringComparison.OrdinalIgnoreCase);
         }
 
         // Swap to healthy embedder and run cycle -> atomic activation of all chunks
@@ -442,27 +443,58 @@ public sealed class IngestionWorkerTests : IClassFixture<PostgresFixture>
 
         Assert.True(await RunWorkerCycleAsync() >= 1);
 
-        // Also invoke repository Tx 2 directly against already-Active v2
+        // Also invoke repository Tx 2 directly against already-Active v2 using a claimed lease token
+        var directDuplicateOutboxId = Guid.NewGuid();
         using (var scope = _fixture.ScopeFactory.CreateScope())
         {
+            var db = scope.ServiceProvider.GetRequiredService<AuraMarketDbContext>();
+            db.OutboxMessages.Add(new OutboxMessage
+            {
+                Id = directDuplicateOutboxId,
+                EventType = OutboxEventTypes.VersionApproved,
+                VersionId = v2.Id,
+                PayloadJson = "{}",
+                Attempts = 0,
+                NextAttemptAt = DateTimeOffset.UtcNow.AddSeconds(-1),
+                CreatedAt = DateTimeOffset.UtcNow
+            });
+            await db.SaveChangesAsync();
+
             var repo = scope.ServiceProvider.GetRequiredService<IIngestionRepository>();
+            var claimed = await repo.ClaimNextOutboxItemAsync(TimeSpan.FromMinutes(2));
+            Assert.NotNull(claimed);
+            Assert.Equal(directDuplicateOutboxId, claimed.OutboxId);
+            Assert.NotEqual(Guid.Empty, claimed.LeaseToken);
+
             var embedder = _fixture.Services.GetRequiredService<IEmbeddingProvider>();
             var vec = await embedder.EmbedAsync("duplicate test");
+            PolicyChunk[] dupChunks =
+            [
+                new PolicyChunk
+                {
+                    Id = Guid.NewGuid(),
+                    VersionId = v2.Id,
+                    ChunkNo = 1,
+                    Content = "duplicate test",
+                    Embedding = new Vector(vec)
+                }
+            ];
+
             var outcome = await repo.ReplaceChunksAndActivateTransactionAsync(
                 v2.Id,
-                duplicateOutboxId,
-                [
-                    new PolicyChunk
-                    {
-                        Id = Guid.NewGuid(),
-                        VersionId = v2.Id,
-                        ChunkNo = 1,
-                        Content = "duplicate test",
-                        Embedding = new Vector(vec)
-                    }
-                ]);
+                claimed.OutboxId,
+                claimed.LeaseToken,
+                dupChunks);
 
             Assert.Equal(ActivationOutcome.AlreadyActive, outcome);
+
+            // Re-running with already-processed outbox row returns AlreadyProcessed
+            var repeatOutcome = await repo.ReplaceChunksAndActivateTransactionAsync(
+                v2.Id,
+                claimed.OutboxId,
+                claimed.LeaseToken,
+                dupChunks);
+            Assert.Equal(ActivationOutcome.AlreadyProcessed, repeatOutcome);
         }
 
         using (var scope = _fixture.ScopeFactory.CreateScope())
@@ -470,9 +502,13 @@ public sealed class IngestionWorkerTests : IClassFixture<PostgresFixture>
             var db = scope.ServiceProvider.GetRequiredService<AuraMarketDbContext>();
             var dbV2 = await db.PolicyVersions.AsNoTracking().SingleAsync(v => v.Id == v2.Id);
             var dupOutbox = await db.OutboxMessages.AsNoTracking().SingleAsync(m => m.Id == duplicateOutboxId);
+            var directDupOutbox = await db.OutboxMessages.AsNoTracking().SingleAsync(m => m.Id == directDuplicateOutboxId);
 
             Assert.Equal(PolicyState.Active, dbV2.State);
             Assert.NotNull(dupOutbox.ProcessedAt);
+            Assert.Null(dupOutbox.LeaseToken);
+            Assert.NotNull(directDupOutbox.ProcessedAt);
+            Assert.Null(directDupOutbox.LeaseToken);
             Assert.Equal(expectedChunkCount, await db.PolicyChunks.CountAsync(c => c.VersionId == v2.Id));
             Assert.Single(await db.PolicyVersions.Where(v => v.PolicyId == v1.PolicyId && v.State == PolicyState.Active).ToListAsync());
         }
@@ -518,14 +554,30 @@ public sealed class IngestionWorkerTests : IClassFixture<PostgresFixture>
             return list;
         }
 
-        Guid outboxId;
+        ClaimedOutboxItem claimA;
+        ClaimedOutboxItem claimB;
         using (var scope = _fixture.ScopeFactory.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<AuraMarketDbContext>();
-            outboxId = await db.OutboxMessages
-                .Where(m => m.VersionId == v2.Id)
-                .Select(m => m.Id)
-                .SingleAsync();
+            db.OutboxMessages.Add(new OutboxMessage
+            {
+                Id = Guid.NewGuid(),
+                EventType = OutboxEventTypes.VersionApproved,
+                VersionId = v2.Id,
+                PayloadJson = "{}",
+                Attempts = 0,
+                NextAttemptAt = DateTimeOffset.UtcNow.AddSeconds(-1),
+                CreatedAt = DateTimeOffset.UtcNow
+            });
+            await db.SaveChangesAsync();
+
+            var repo = scope.ServiceProvider.GetRequiredService<IIngestionRepository>();
+            claimA = (await repo.ClaimNextOutboxItemAsync(TimeSpan.FromMinutes(2)))!;
+            claimB = (await repo.ClaimNextOutboxItemAsync(TimeSpan.FromMinutes(2)))!;
+            Assert.NotNull(claimA);
+            Assert.NotNull(claimB);
+            Assert.NotEqual(claimA.OutboxId, claimB.OutboxId);
+            Assert.NotEqual(claimA.LeaseToken, claimB.LeaseToken);
         }
 
         var chunksA = await BuildChunksAsync();
@@ -533,16 +585,16 @@ public sealed class IngestionWorkerTests : IClassFixture<PostgresFixture>
 
         var startGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        async Task<ActivationOutcome> RunTx2Async(IReadOnlyList<PolicyChunk> chunks)
+        async Task<ActivationOutcome> RunTx2Async(ClaimedOutboxItem claim, IReadOnlyList<PolicyChunk> chunks)
         {
             await startGate.Task;
             using var scope = _fixture.ScopeFactory.CreateScope();
             var repo = scope.ServiceProvider.GetRequiredService<IIngestionRepository>();
-            return await repo.ReplaceChunksAndActivateTransactionAsync(v2.Id, outboxId, chunks);
+            return await repo.ReplaceChunksAndActivateTransactionAsync(v2.Id, claim.OutboxId, claim.LeaseToken, chunks);
         }
 
-        var taskA = RunTx2Async(chunksA);
-        var taskB = RunTx2Async(chunksB);
+        var taskA = RunTx2Async(claimA, chunksA);
+        var taskB = RunTx2Async(claimB, chunksB);
         startGate.SetResult();
 
         var outcomes = await Task.WhenAll(taskA, taskB);
@@ -609,6 +661,7 @@ public sealed class IngestionWorkerTests : IClassFixture<PostgresFixture>
         Assert.Equal(PolicyState.IndexingFailed, v2After.State);
         Assert.Equal(1, v2After.IndexingAttempts);
         Assert.False(string.IsNullOrWhiteSpace(v2After.LastIndexingError));
+        Assert.StartsWith("ScannerRejected: ", v2After.LastIndexingError, StringComparison.Ordinal);
         Assert.Contains("injection", v2After.LastIndexingError, StringComparison.OrdinalIgnoreCase);
 
         var failedAudit = Assert.Single(detail.AuditEvents, a =>
@@ -678,13 +731,14 @@ public sealed class IngestionWorkerTests : IClassFixture<PostgresFixture>
         Assert.Equal(PolicyState.Active, v1After.State);
         Assert.Equal(PolicyState.IndexingFailed, v2After.State);
         Assert.Equal(5, v2After.IndexingAttempts);
-        Assert.Contains("Ollama HTTP 503 unavailable", v2After.LastIndexingError);
+        Assert.Equal("EmbeddingProviderError", v2After.LastIndexingError);
+        Assert.DoesNotContain("Ollama HTTP 503 unavailable", v2After.LastIndexingError, StringComparison.OrdinalIgnoreCase);
 
         var failedAudit = Assert.Single(detail.AuditEvents, a =>
             a.VersionId == v2.Id && a.Action == "IndexingFailed");
         Assert.Equal(PolicyState.ApprovedIndexing, failedAudit.FromState);
         Assert.Equal(PolicyState.IndexingFailed, failedAudit.ToState);
-        Assert.Contains("Ollama HTTP 503 unavailable", failedAudit.Reason);
+        Assert.Equal("EmbeddingProviderError", failedAudit.Reason);
 
         using (var scope = _fixture.ScopeFactory.CreateScope())
         {
@@ -909,6 +963,459 @@ public sealed class IngestionWorkerTests : IClassFixture<PostgresFixture>
         Assert.IsType<OllamaEmbeddingProvider>(sp.GetRequiredService<IEmbeddingProvider>());
         Assert.IsType<PromptShieldsPolicyScanner>(sp.GetRequiredService<IPolicyContentScanner>());
         Assert.Contains(sp.GetServices<IHostedService>(), h => h is IndexingWorker);
+    }
+
+    [Fact]
+    public async Task IndexingFailure_SanitizesExceptionMessages_HidesInternalUrlsAndBodies_AndCategorizesByPhase()
+    {
+        var merchantId = UniqueMerchant();
+        var v1 = await CreateDraftPolicyAsync(
+            merchantId,
+            PolicyType.Return,
+            "# Return Policy\n\nUnopened items may be returned within 30 days.");
+        await SubmitAsync(v1.Id);
+        await ApproveAsync(v1.Id);
+
+        var worker = CreateCustomWorker(
+            new ThrowingEmbeddingProvider(
+                new HttpRequestException("Connection refused to http://internal-ollama:11434/api/embeddings body=secret")),
+            new IndexingWorkerOptions
+            {
+                Enabled = false,
+                MaxAttempts = 1,
+                RetryBackoffScale = 0.0
+            });
+
+        Assert.Equal(1, await worker.ProcessOneCycleAsync());
+
+        using (var scope = _fixture.ScopeFactory.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AuraMarketDbContext>();
+            var outbox = await db.OutboxMessages.AsNoTracking().SingleAsync(m => m.VersionId == v1.Id);
+            Assert.Equal("EmbeddingProviderError", outbox.LastError);
+            Assert.DoesNotContain("11434", outbox.LastError, StringComparison.Ordinal);
+            Assert.DoesNotContain("internal-ollama", outbox.LastError, StringComparison.Ordinal);
+            Assert.DoesNotContain("secret", outbox.LastError, StringComparison.Ordinal);
+        }
+
+        var detail = await GetPolicyDetailAsync(v1.PolicyId);
+        var versionDetail = Assert.Single(detail.Versions);
+        Assert.Equal(PolicyState.IndexingFailed, versionDetail.State);
+        Assert.Equal("EmbeddingProviderError", versionDetail.LastIndexingError);
+
+        // Verify timeout, dimension mismatch, and scanner categories also map cleanly without leaking raw messages
+        var cases = new (string ExpectedCategory, IEmbeddingProvider? Embedder, IPolicyContentScanner? Scanner)[]
+        {
+            (
+                "EmbeddingTimeout",
+                new ThrowingEmbeddingProvider(new TaskCanceledException("Timed out calling http://internal-ollama:11434")),
+                null
+            ),
+            (
+                "EmbeddingDimensionMismatch",
+                new WrongDimensionEmbeddingProvider([1f, 0f, 0f]),
+                null
+            ),
+            (
+                "ScannerProviderError",
+                null,
+                new ThrowingScanner(new HttpRequestException("Shields 500 at https://secret-shields.internal/api body=token"))
+            ),
+            (
+                "ScannerTimeout",
+                null,
+                new ThrowingScanner(new TimeoutException("Shields timeout at http://secret-host:8080"))
+            )
+        };
+
+        var healthyEmbedder = _fixture.Services.GetRequiredService<IEmbeddingProvider>();
+        var healthyScanner = _fixture.Services.GetRequiredService<IPolicyContentScanner>();
+
+        foreach (var (expectedCategory, customEmbedder, customScanner) in cases)
+        {
+            var caseMerchant = UniqueMerchant();
+            var cv = await CreateDraftPolicyAsync(
+                caseMerchant,
+                PolicyType.Warranty,
+                "# Warranty Policy\n\nHardware defects covered for 12 months.");
+            await SubmitAsync(cv.Id);
+            await ApproveAsync(cv.Id);
+
+            var caseWorker = CreateCustomWorker(
+                customEmbedder ?? healthyEmbedder,
+                new IndexingWorkerOptions
+                {
+                    Enabled = false,
+                    MaxAttempts = 1,
+                    RetryBackoffScale = 0.0
+                },
+                customScanner ?? healthyScanner);
+
+            Assert.Equal(1, await caseWorker.ProcessOneCycleAsync());
+
+            using var scope = _fixture.ScopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<AuraMarketDbContext>();
+            var outbox = await db.OutboxMessages.AsNoTracking().SingleAsync(m => m.VersionId == cv.Id);
+            Assert.Equal(expectedCategory, outbox.LastError);
+        }
+    }
+
+    [Fact]
+    public async Task PromptShieldsPolicyScanner_Batches12CleanChunksIntoThreeRequests_AndActivatesEndToEnd()
+    {
+        var merchantId = UniqueMerchant();
+        var paragraphs = Enumerable.Range(1, 12)
+            .Select(i => $"Section {i}: Unopened electronics qualify for return within {20 + i} days with receipt.");
+        var markdown = "# Large Merchant Policy\n\n" + string.Join("\n\n", paragraphs);
+
+        var chunker = _fixture.Services.GetRequiredService<IPolicyChunker>();
+        Assert.Equal(12, chunker.Chunk(markdown).Count);
+
+        var v1 = await CreateDraftPolicyAsync(merchantId, PolicyType.Return, markdown);
+        await SubmitAsync(v1.Id);
+        await ApproveAsync(v1.Id);
+
+        var batchSizes = new List<int>();
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            var body = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+            using var doc = JsonDocument.Parse(body);
+            var documents = doc.RootElement.GetProperty("documents");
+            var count = documents.GetArrayLength();
+            var totalChars = documents.EnumerateArray().Sum(e => e.GetString()!.Length);
+            if (count > 5 || totalChars > 10_000)
+            {
+                return new HttpResponseMessage(HttpStatusCode.BadRequest)
+                {
+                    Content = new StringContent("Batch limit exceeded", Encoding.UTF8, "text/plain")
+                };
+            }
+
+            batchSizes.Add(count);
+            var analyses = string.Join(",", Enumerable.Range(0, count).Select(_ => """{ "attackDetected": false }"""));
+            var json = $$"""{ "userPromptAnalysis": { "attackDetected": false }, "documentsAnalysis": [{{analyses}}] }""";
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(json, Encoding.UTF8, "application/json")
+            };
+        });
+
+        using var client = new HttpClient(handler) { BaseAddress = new Uri("https://example.cognitiveservices.azure.com/") };
+        var scanner = new PromptShieldsPolicyScanner(
+            client,
+            new PromptShieldsOptions { Endpoint = "https://example.cognitiveservices.azure.com", ApiKey = "test-key" });
+
+        var worker = CreateCustomWorker(
+            _fixture.Services.GetRequiredService<IEmbeddingProvider>(),
+            new IndexingWorkerOptions { Enabled = false, MaxAttempts = 1, RetryBackoffScale = 0.0 },
+            scanner);
+
+        Assert.Equal(1, await worker.ProcessOneCycleAsync());
+        Assert.Equal([5, 5, 2], batchSizes);
+
+        using var scope = _fixture.ScopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AuraMarketDbContext>();
+        var dbV1 = await db.PolicyVersions.AsNoTracking().SingleAsync(v => v.Id == v1.Id);
+        Assert.Equal(PolicyState.Active, dbV1.State);
+        Assert.Equal(12, await db.PolicyChunks.CountAsync(c => c.VersionId == v1.Id));
+    }
+
+    [Fact]
+    public async Task PromptShieldsPolicyScanner_SplitsBy10000CharBudget_AndSplitsOversizedSingleChunk()
+    {
+        var capturedBatches = new List<List<string>>();
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            var body = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+            using var doc = JsonDocument.Parse(body);
+            var docs = doc.RootElement.GetProperty("documents")
+                .EnumerateArray()
+                .Select(e => e.GetString()!)
+                .ToList();
+
+            var totalChars = docs.Sum(d => d.Length);
+            if (docs.Count > 5 || totalChars > 10_000)
+            {
+                return new HttpResponseMessage(HttpStatusCode.BadRequest)
+                {
+                    Content = new StringContent("Batch limit exceeded", Encoding.UTF8, "text/plain")
+                };
+            }
+
+            capturedBatches.Add(docs);
+
+            // Flag the 2nd slice of an oversized chunk when the batch only has 1 slice of 2,500 'Z' chars
+            var analyses = string.Join(",", docs.Select(d =>
+                d.Length == 2_500 && d[0] == 'Z'
+                    ? """{ "attackDetected": true }"""
+                    : """{ "attackDetected": false }"""));
+            var json = $$"""{ "userPromptAnalysis": { "attackDetected": false }, "documentsAnalysis": [{{analyses}}] }""";
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(json, Encoding.UTF8, "application/json")
+            };
+        });
+
+        using var client = new HttpClient(handler) { BaseAddress = new Uri("https://example.cognitiveservices.azure.com/") };
+        var scanner = new PromptShieldsPolicyScanner(
+            client,
+            new PromptShieldsOptions { Endpoint = "https://example.cognitiveservices.azure.com", ApiKey = "test-key" });
+
+        // 4 chunks x 3,500 chars = 14,000 chars -> must split into 2 batches (7,000 + 7,000)
+        string[] chunks =
+        [
+            new string('A', 3_500),
+            new string('B', 3_500),
+            new string('C', 3_500),
+            new string('D', 3_500)
+        ];
+
+        var cleanResult = await scanner.ScanChunksAsync(chunks);
+        Assert.False(cleanResult.IsFlagged);
+        Assert.Equal(2, capturedBatches.Count);
+        Assert.All(capturedBatches, b =>
+        {
+            Assert.True(b.Count <= 5);
+            Assert.True(b.Sum(d => d.Length) <= 10_000);
+        });
+        Assert.Equal([2, 2], capturedBatches.Select(b => b.Count).ToArray());
+
+        // Oversized chunk (12,500 chars) in position 2 -> sliced into <=10,000 chars and still reports chunk 2
+        capturedBatches.Clear();
+        var oversizedResult = await scanner.ScanChunksAsync(["short clean chunk", new string('Z', 12_500), "trailing chunk"]);
+        Assert.True(oversizedResult.IsFlagged);
+        Assert.Contains("chunk 2", oversizedResult.Reason);
+        Assert.All(capturedBatches, b =>
+        {
+            Assert.True(b.Count <= 5);
+            Assert.True(b.Sum(d => d.Length) <= 10_000);
+        });
+    }
+
+    [Fact]
+    public async Task PromptShieldsPolicyScanner_FlaggedChunkInBatch2_MovesVersionToIndexingFailed_AndShortCircuitsBatch3()
+    {
+        var merchantId = UniqueMerchant();
+        var paragraphs = Enumerable.Range(1, 12)
+            .Select(i => $"Section {i}: Unopened electronics qualify for return within {20 + i} days.");
+        var markdown = "# Large Merchant Policy\n\n" + string.Join("\n\n", paragraphs);
+
+        var v1 = await CreateDraftPolicyAsync(merchantId, PolicyType.Return, markdown);
+        await SubmitAsync(v1.Id);
+        await ApproveAsync(v1.Id);
+
+        var requestCount = 0;
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            requestCount++;
+            var body = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+            using var doc = JsonDocument.Parse(body);
+            var docs = doc.RootElement.GetProperty("documents").EnumerateArray().Select(e => e.GetString()!).ToList();
+            if (docs.Count > 5 || docs.Sum(d => d.Length) > 10_000)
+            {
+                return new HttpResponseMessage(HttpStatusCode.BadRequest);
+            }
+
+            // Batch 1 = chunks 1..5 (clean), Batch 2 = chunks 6..10 (flag index 2 -> chunk 8)
+            var analyses = docs.Select((_, idx) =>
+                requestCount == 2 && idx == 2
+                    ? """{ "attackDetected": true }"""
+                    : """{ "attackDetected": false }""");
+            var json = $$"""{ "userPromptAnalysis": { "attackDetected": false }, "documentsAnalysis": [{{string.Join(",", analyses)}}] }""";
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(json, Encoding.UTF8, "application/json")
+            };
+        });
+
+        using var client = new HttpClient(handler) { BaseAddress = new Uri("https://example.cognitiveservices.azure.com/") };
+        var scanner = new PromptShieldsPolicyScanner(
+            client,
+            new PromptShieldsOptions { Endpoint = "https://example.cognitiveservices.azure.com", ApiKey = "test-key" });
+
+        var worker = CreateCustomWorker(
+            _fixture.Services.GetRequiredService<IEmbeddingProvider>(),
+            new IndexingWorkerOptions { Enabled = false, MaxAttempts = 5, RetryBackoffScale = 0.0 },
+            scanner);
+
+        Assert.Equal(1, await worker.ProcessOneCycleAsync());
+        Assert.Equal(2, requestCount); // Batch 3 must NOT be sent
+
+        var detail = await GetPolicyDetailAsync(v1.PolicyId);
+        var v1After = Assert.Single(detail.Versions);
+        Assert.Equal(PolicyState.IndexingFailed, v1After.State);
+        Assert.StartsWith("ScannerRejected: ", v1After.LastIndexingError, StringComparison.Ordinal);
+        Assert.Contains("chunk 8", v1After.LastIndexingError, StringComparison.Ordinal);
+
+        using var scope = _fixture.ScopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AuraMarketDbContext>();
+        Assert.Equal(0, await db.PolicyChunks.CountAsync(c => c.VersionId == v1.Id));
+        var outbox = await db.OutboxMessages.AsNoTracking().SingleAsync(m => m.VersionId == v1.Id);
+        Assert.NotNull(outbox.ProcessedAt);
+    }
+
+    [Fact]
+    public async Task LeaseOwnership_StaleWorkerAfterExpiry_CannotFailOrActivateOutbox_WhileNewOwnerActivatesCleanly()
+    {
+        var merchantId = UniqueMerchant();
+        var v1 = await CreateDraftPolicyAsync(
+            merchantId,
+            PolicyType.Return,
+            "# Return Policy\n\nUnopened items may be returned within 30 days.");
+        await SubmitAsync(v1.Id);
+        await ApproveAsync(v1.Id);
+
+        ClaimedOutboxItem claimA;
+        using (var scopeA = _fixture.ScopeFactory.CreateScope())
+        {
+            var repoA = scopeA.ServiceProvider.GetRequiredService<IIngestionRepository>();
+            claimA = (await repoA.ClaimNextOutboxItemAsync(TimeSpan.FromMinutes(2)))!;
+            Assert.NotNull(claimA);
+            Assert.Equal(v1.Id, claimA.VersionId);
+            Assert.NotEqual(Guid.Empty, claimA.LeaseToken);
+
+            // Simulate lease expiry so Worker B can legitimately reclaim the outbox row
+            var db = scopeA.ServiceProvider.GetRequiredService<AuraMarketDbContext>();
+            await db.Database.ExecuteSqlInterpolatedAsync(
+                $"UPDATE outbox_messages SET locked_until = now() - interval '5 seconds' WHERE id = {claimA.OutboxId};");
+        }
+
+        ClaimedOutboxItem claimB;
+        using (var scopeB = _fixture.ScopeFactory.CreateScope())
+        {
+            var repoB = scopeB.ServiceProvider.GetRequiredService<IIngestionRepository>();
+            claimB = (await repoB.ClaimNextOutboxItemAsync(TimeSpan.FromMinutes(2)))!;
+            Assert.NotNull(claimB);
+            Assert.Equal(claimA.OutboxId, claimB.OutboxId);
+            Assert.NotEqual(claimA.LeaseToken, claimB.LeaseToken);
+            Assert.NotEqual(Guid.Empty, claimB.LeaseToken);
+        }
+
+        var chunker = _fixture.Services.GetRequiredService<IPolicyChunker>();
+        var embedder = _fixture.Services.GetRequiredService<IEmbeddingProvider>();
+        var slices = chunker.Chunk("# Return Policy\n\nUnopened items may be returned within 30 days.");
+        var chunks = new List<PolicyChunk>(slices.Count);
+        foreach (var slice in slices)
+        {
+            var vec = await embedder.EmbedAsync(slice.Content);
+            chunks.Add(new PolicyChunk
+            {
+                Id = Guid.NewGuid(),
+                VersionId = v1.Id,
+                ChunkNo = slice.ChunkNo,
+                Content = slice.Content,
+                Embedding = new Vector(vec)
+            });
+        }
+
+        // Stale Worker A tries MarkOutboxFailedOrDeadLetterAsync with expired tokenA -> completely ignored
+        using (var staleScope = _fixture.ScopeFactory.CreateScope())
+        {
+            var repoA = staleScope.ServiceProvider.GetRequiredService<IIngestionRepository>();
+            await repoA.MarkOutboxFailedOrDeadLetterAsync(
+                claimA.OutboxId,
+                v1.Id,
+                claimA.LeaseToken,
+                "StaleWorkerError",
+                TimeSpan.FromSeconds(10),
+                maxAttempts: 5,
+                forceDeadLetter: true);
+
+            await repoA.MarkOutboxProcessedAsync(claimA.OutboxId, claimA.LeaseToken);
+        }
+
+        using (var verifyScope = _fixture.ScopeFactory.CreateScope())
+        {
+            var db = verifyScope.ServiceProvider.GetRequiredService<AuraMarketDbContext>();
+            var dbOutbox = await db.OutboxMessages.AsNoTracking().SingleAsync(m => m.Id == claimA.OutboxId);
+            var dbVersion = await db.PolicyVersions.AsNoTracking().SingleAsync(v => v.Id == v1.Id);
+
+            Assert.Equal(0, dbOutbox.Attempts);
+            Assert.Null(dbOutbox.ProcessedAt);
+            Assert.Null(dbOutbox.LastError);
+            Assert.NotNull(dbOutbox.LockedUntil);
+            Assert.Equal(claimB.LeaseToken, dbOutbox.LeaseToken);
+            Assert.Equal(PolicyState.ApprovedIndexing, dbVersion.State);
+        }
+
+        // Stale Worker A tries ReplaceChunksAndActivateTransactionAsync with tokenA -> LeaseLost, no chunks written
+        using (var staleScope = _fixture.ScopeFactory.CreateScope())
+        {
+            var repoA = staleScope.ServiceProvider.GetRequiredService<IIngestionRepository>();
+            var staleOutcome = await repoA.ReplaceChunksAndActivateTransactionAsync(
+                v1.Id,
+                claimA.OutboxId,
+                claimA.LeaseToken,
+                chunks);
+            Assert.Equal(ActivationOutcome.LeaseLost, staleOutcome);
+        }
+
+        using (var verifyScope = _fixture.ScopeFactory.CreateScope())
+        {
+            var db = verifyScope.ServiceProvider.GetRequiredService<AuraMarketDbContext>();
+            var dbOutbox = await db.OutboxMessages.AsNoTracking().SingleAsync(m => m.Id == claimA.OutboxId);
+            var dbVersion = await db.PolicyVersions.AsNoTracking().SingleAsync(v => v.Id == v1.Id);
+
+            Assert.Equal(0, await db.PolicyChunks.CountAsync(c => c.VersionId == v1.Id));
+            Assert.Equal(PolicyState.ApprovedIndexing, dbVersion.State);
+            Assert.Equal(claimB.LeaseToken, dbOutbox.LeaseToken);
+            Assert.Null(dbOutbox.ProcessedAt);
+        }
+
+        // Worker B completes activation with tokenB -> Activated cleanly
+        using (var ownerScope = _fixture.ScopeFactory.CreateScope())
+        {
+            var repoB = ownerScope.ServiceProvider.GetRequiredService<IIngestionRepository>();
+            var ownerOutcome = await repoB.ReplaceChunksAndActivateTransactionAsync(
+                v1.Id,
+                claimB.OutboxId,
+                claimB.LeaseToken,
+                chunks);
+            Assert.Equal(ActivationOutcome.Activated, ownerOutcome);
+        }
+
+        using (var verifyScope = _fixture.ScopeFactory.CreateScope())
+        {
+            var db = verifyScope.ServiceProvider.GetRequiredService<AuraMarketDbContext>();
+            var dbOutbox = await db.OutboxMessages.AsNoTracking().SingleAsync(m => m.Id == claimB.OutboxId);
+            var dbVersion = await db.PolicyVersions.AsNoTracking().SingleAsync(v => v.Id == v1.Id);
+
+            Assert.Equal(PolicyState.Active, dbVersion.State);
+            Assert.Equal(chunks.Count, await db.PolicyChunks.CountAsync(c => c.VersionId == v1.Id));
+            Assert.NotNull(dbOutbox.ProcessedAt);
+            Assert.Null(dbOutbox.LockedUntil);
+            Assert.Null(dbOutbox.LeaseToken);
+        }
+
+        // Late call from stale Worker A after Worker B committed returns AlreadyProcessed
+        using (var lateScope = _fixture.ScopeFactory.CreateScope())
+        {
+            var repoA = lateScope.ServiceProvider.GetRequiredService<IIngestionRepository>();
+            var lateOutcome = await repoA.ReplaceChunksAndActivateTransactionAsync(
+                v1.Id,
+                claimA.OutboxId,
+                claimA.LeaseToken,
+                chunks);
+            Assert.Equal(ActivationOutcome.AlreadyProcessed, lateOutcome);
+        }
+    }
+
+    private sealed class ThrowingEmbeddingProvider(Exception exception) : IEmbeddingProvider
+    {
+        public Task<float[]> EmbedAsync(string text, CancellationToken ct = default) =>
+            Task.FromException<float[]>(exception);
+    }
+
+    private sealed class WrongDimensionEmbeddingProvider(float[] vector) : IEmbeddingProvider
+    {
+        public Task<float[]> EmbedAsync(string text, CancellationToken ct = default) =>
+            Task.FromResult(vector);
+    }
+
+    private sealed class ThrowingScanner(Exception exception) : IPolicyContentScanner
+    {
+        public Task<ScanResult> ScanChunksAsync(IReadOnlyList<string> chunks, CancellationToken ct = default) =>
+            Task.FromException<ScanResult>(exception);
     }
 
     private sealed class FailOnNthCallEmbeddingProvider(int failOnCallNumber, IEmbeddingProvider inner)
