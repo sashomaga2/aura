@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using AuraMarket.Contracts;
 using AuraMarket.Governance.Entities;
+using AuraMarket.Ingestion.Chunking;
 using AuraMarket.Ingestion.Entities;
 using Microsoft.EntityFrameworkCore;
 using Pgvector;
@@ -12,6 +13,7 @@ namespace AuraMarket.Infrastructure.Persistence;
 public static partial class SeedData
 {
     public static readonly string[] SeededMerchants = ["m_techzone", "m_homestyle", "m_urbanwear"];
+    private static readonly MarkdownPolicyChunker PolicyChunker = new();
 
     private sealed record SeedSpec(
         string MerchantId,
@@ -252,20 +254,10 @@ public static partial class SeedData
         });
     }
 
-    private static List<string> SplitChunks(string markdown)
-    {
-        var blocks = markdown
-            .Split(["\r\n\r\n", "\n\n"], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        var result = new List<string>();
-        foreach (var block in blocks)
-        {
-            if (!string.IsNullOrWhiteSpace(block))
-            {
-                result.Add(block);
-            }
-        }
-        return result.Count > 0 ? result : [markdown.Trim()];
-    }
+    private static List<string> SplitChunks(string markdown) =>
+        PolicyChunker.Chunk(markdown)
+            .Select(slice => slice.Content)
+            .ToList();
 
     public static Vector ComputeDeterministicEmbedding(string text, int dimensions = 384)
     {

@@ -106,7 +106,7 @@ public sealed partial class CitationVerifier
             }
 
             var cleanedText = hasInvalidMarker
-                ? StripInvalidMarkers(rawSentence, validRefSet)
+                ? TextVerificationHelpers.StripCitationMarkers(rawSentence, validRefSet)
                 : rawSentence.Trim();
 
             if (string.IsNullOrWhiteSpace(cleanedText))
@@ -133,25 +133,6 @@ public sealed partial class CitationVerifier
         return new VerifiedDraft(survivingSentences, survivingCitations);
     }
 
-    private static string StripInvalidMarkers(string sentence, HashSet<int> validRefs)
-    {
-        var stripped = CitationMarkerRegex().Replace(sentence, match =>
-        {
-            if (int.TryParse(match.Groups["ref"].Value, out var refNum) && validRefs.Contains(refNum))
-            {
-                return match.Value;
-            }
-
-            return string.Empty;
-        });
-
-        var collapsed = TextVerificationHelpers.NormalizeWhitespace(stripped);
-        return SpaceBeforePunctuationRegex().Replace(collapsed, "$1");
-    }
-
     [GeneratedRegex(@"\[(?<ref>\d+)\]")]
     private static partial Regex CitationMarkerRegex();
-
-    [GeneratedRegex(@"\s+([.,;!?])")]
-    private static partial Regex SpaceBeforePunctuationRegex();
 }

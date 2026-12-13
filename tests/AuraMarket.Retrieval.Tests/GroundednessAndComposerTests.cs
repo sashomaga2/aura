@@ -271,6 +271,114 @@ public sealed class GroundednessAndComposerTests
             CancellationToken.None));
     }
 
+    [Fact]
+    public async Task LlmGroundednessJudge_StripsCitationMarkersFromSentencePrompt_WithoutBreakingWhitespace()
+    {
+        string? capturedUserPrompt = null;
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            var body = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+            using var doc = JsonDocument.Parse(body);
+            capturedUserPrompt = doc.RootElement.GetProperty("messages")[1].GetProperty("content").GetString();
+
+            var json = JsonSerializer.Serialize(new
+            {
+                choices = new[]
+                {
+                    new { message = new { content = "YES" } }
+                }
+            });
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(json, Encoding.UTF8, "application/json")
+            };
+        });
+
+        using var client = new HttpClient(handler);
+        var judge = new LlmGroundednessJudge(
+            client,
+            new LlmGroundednessJudgeOptions
+            {
+                Endpoint = "http://localhost:11434",
+                Model = "llama3.2"
+            });
+
+        var entailed = await judge.IsEntailedAsync(
+            "Opened electronics [2] returned within 14 days [3] incur a 15% restocking fee [2][3].",
+            ["Opened electronics returned within 14 days incur a 15% restocking fee."],
+            CancellationToken.None);
+
+        Assert.True(entailed);
+        Assert.NotNull(capturedUserPrompt);
+        var normalizedPrompt = capturedUserPrompt.Replace("\r\n", "\n", StringComparison.Ordinal);
+        Assert.Contains("[1] Opened electronics returned within 14 days incur a 15% restocking fee.", normalizedPrompt);
+        Assert.Contains("Sentence: Opened electronics returned within 14 days incur a 15% restocking fee.", normalizedPrompt);
+        Assert.DoesNotContain("[2]", normalizedPrompt);
+        Assert.DoesNotContain("[3]", normalizedPrompt);
+        Assert.DoesNotContain("  ", normalizedPrompt);
+        Assert.DoesNotContain(" .", normalizedPrompt);
+    }
+
+    [Fact]
+    public async Task AnswerComposer_WithLlmGroundednessJudge_OnRef2_StripsMarkerFromJudgePrompt()
+    {
+        var chunk1 = MakeChunk("Unopened electronics may be returned within 30 days of delivery.", 1);
+        var chunk2 = MakeChunk("Opened electronics returned within 14 days incur a 15% restocking fee.", 2);
+
+        var draft = new ChatDraft(
+            "Opened electronics returned within 14 days incur a 15% restocking fee [2].",
+            [new DraftCitation(2, "Opened electronics returned within 14 days incur a 15% restocking fee.")]);
+
+        string? capturedUserPrompt = null;
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            var body = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+            using var doc = JsonDocument.Parse(body);
+            capturedUserPrompt = doc.RootElement.GetProperty("messages")[1].GetProperty("content").GetString();
+
+            var normalized = capturedUserPrompt!.Replace("\r\n", "\n", StringComparison.Ordinal);
+            var strictVerdict = normalized.Contains(
+                "Sentence: Opened electronics returned within 14 days incur a 15% restocking fee.\n",
+                StringComparison.Ordinal) && !normalized.Contains("[2]", StringComparison.Ordinal)
+                ? "YES"
+                : "NO";
+
+            var json = JsonSerializer.Serialize(new
+            {
+                choices = new[]
+                {
+                    new { message = new { content = strictVerdict } }
+                }
+            });
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(json, Encoding.UTF8, "application/json")
+            };
+        });
+
+        using var client = new HttpClient(handler);
+        var judge = new LlmGroundednessJudge(
+            client,
+            new LlmGroundednessJudgeOptions
+            {
+                Endpoint = "http://localhost:11434",
+                Model = "llama3.2"
+            });
+
+        var composer = new AnswerComposer(
+            new ScriptedChatProvider(draft),
+            new CitationVerifier(),
+            judge);
+
+        var response = await composer.ComposeAsync("Restocking fee?", [chunk1, chunk2], SnapshotAt, CancellationToken.None);
+
+        Assert.Equal("Opened electronics returned within 14 days incur a 15% restocking fee [2].", response.Answer);
+        var citation = Assert.Single(response.Citations);
+        Assert.Equal(2, citation.Ref);
+        Assert.NotNull(capturedUserPrompt);
+        Assert.DoesNotContain("[2]", capturedUserPrompt);
+    }
+
     private static RetrievedChunk MakeChunk(string content, int chunkNo) =>
         new(
             ChunkId: Guid.NewGuid(),

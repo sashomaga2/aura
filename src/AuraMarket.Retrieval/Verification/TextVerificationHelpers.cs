@@ -2,7 +2,7 @@ using System.Text.RegularExpressions;
 
 namespace AuraMarket.Retrieval.Verification;
 
-internal static partial class TextVerificationHelpers
+public static partial class TextVerificationHelpers
 {
     private static readonly HashSet<string> KnownAbbreviations = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -40,6 +40,24 @@ internal static partial class TextVerificationHelpers
         }
 
         return WhitespaceRegex().Replace(text, " ").Trim();
+    }
+
+    public static string StripCitationMarkers(string text, IReadOnlySet<int>? refsToKeep = null)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return string.Empty;
+        }
+
+        var stripped = refsToKeep is null
+            ? CitationMarkerOnlyRegex().Replace(text, string.Empty)
+            : CitationMarkerRefRegex().Replace(text, match =>
+                int.TryParse(match.Groups["ref"].Value, out var refNum) && refsToKeep.Contains(refNum)
+                    ? match.Value
+                    : string.Empty);
+
+        var collapsed = NormalizeWhitespace(stripped);
+        return SpaceBeforePunctuationRegex().Replace(collapsed, "$1");
     }
 
     public static IReadOnlyList<string> SplitSentences(string text)
@@ -213,4 +231,10 @@ internal static partial class TextVerificationHelpers
 
     [GeneratedRegex(@"\[\d+\]")]
     private static partial Regex CitationMarkerOnlyRegex();
+
+    [GeneratedRegex(@"\[(?<ref>\d+)\]")]
+    private static partial Regex CitationMarkerRefRegex();
+
+    [GeneratedRegex(@"\s+([.,;!?)])")]
+    private static partial Regex SpaceBeforePunctuationRegex();
 }

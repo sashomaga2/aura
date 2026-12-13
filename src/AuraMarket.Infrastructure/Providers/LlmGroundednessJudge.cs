@@ -92,8 +92,10 @@ public sealed partial class LlmGroundednessJudge : IGroundednessJudge
             sb.Append('[').Append(i + 1).Append("] ").AppendLine(citedChunkTexts[i]);
         }
 
+        var cleanSentence = TextVerificationHelpers.StripCitationMarkers(sentence);
+
         sb.AppendLine();
-        sb.Append("Sentence: ").AppendLine(sentence);
+        sb.Append("Sentence: ").AppendLine(cleanSentence);
         sb.Append("Answer (YES or NO):");
         return sb.ToString();
     }

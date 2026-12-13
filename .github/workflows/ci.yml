@@ -34,7 +34,10 @@ jobs:
         run: dotnet test AuraMarket.sln --no-build --configuration Release
 
       - name: Install web dependencies
-        run: npm --prefix web install
+        run: npm --prefix web ci
+
+      - name: Run web tests
+        run: npm --prefix web test -- --run
 
       - name: Build web app
         run: npm --prefix web run build
