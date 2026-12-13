@@ -22,6 +22,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\AuraMarket.Contracts\AuraMarket.Contracts.csproj" />
+    <ProjectReference Include="..\..\src\AuraMarket.Infrastructure\AuraMarket.Infrastructure.csproj" />
     <ProjectReference Include="..\..\src\AuraMarket.Retrieval\AuraMarket.Retrieval.csproj" />
   </ItemGroup>
 
