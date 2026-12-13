@@ -1,16 +1,34 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createApiClient, toProblemDetails } from './api/client';
+import { ROLE_PRESETS, type ActorContext, type PolicyDto, type ProblemDetails } from './api/types';
+import { ComplianceConsole } from './components/ComplianceConsole';
+import { ErrorBanner } from './components/ErrorBanner';
+import { LeakCheckDemo } from './components/LeakCheckDemo';
+import { RoleSwitcher } from './components/RoleSwitcher';
+import { SupportQuery } from './components/SupportQuery';
 
 type HealthState = 'checking' | 'connected' | 'unavailable';
+type WorkspaceTab = 'compliance' | 'support' | 'leak-check';
 
 export function App() {
   const [health, setHealth] = useState<HealthState>('checking');
+  const [actorContext, setActorContext] = useState<ActorContext>(ROLE_PRESETS[0]);
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('compliance');
+  const [problem, setProblem] = useState<ProblemDetails | null>(null);
+  const [policies, setPolicies] = useState<PolicyDto[]>([]);
+
+  const actorRef = useRef(actorContext);
+  actorRef.current = actorContext;
+
+  const client = useMemo(() => createApiClient(() => actorRef.current), []);
 
   useEffect(() => {
     let cancelled = false;
-    fetch('/health')
+    client
+      .getHealth()
       .then((res) => {
         if (!cancelled) {
-          setHealth(res.ok ? 'connected' : 'unavailable');
+          setHealth(res.status === 'ok' ? 'connected' : 'unavailable');
         }
       })
       .catch(() => {
@@ -22,7 +40,26 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [client]);
+
+  const refreshPolicies = useCallback(async () => {
+    try {
+      const list = await client.listPolicies();
+      setPolicies(list);
+    } catch (err) {
+      setProblem(toProblemDetails(err));
+    }
+  }, [client]);
+
+  useEffect(() => {
+    if (activeTab !== 'compliance' && policies.length === 0) {
+      void refreshPolicies();
+    }
+  }, [activeTab, policies.length, refreshPolicies]);
+
+  const merchants = useMemo(() => {
+    return Array.from(new Set(policies.map((p) => p.merchantId))).sort();
+  }, [policies]);
 
   return (
     <main className="shell">
@@ -33,17 +70,70 @@ export function App() {
             Governed policy management and fail-closed retrieval over active merchant policies.
           </p>
         </div>
-        <span className={`badge badge-${health}`}>
-          API Health: {health}
-        </span>
+        <span className={`badge badge-${health}`}>API Health: {health}</span>
       </header>
-      <section className="card">
-        <h2>Workspace Scaffold Ready</h2>
-        <p>
-          Compliance Console, Support Query, Role Switcher, and Leak-Check Demo modules will be
-          mounted here as governance and retrieval APIs come online.
-        </p>
-      </section>
+
+      <RoleSwitcher value={actorContext} onChange={setActorContext} />
+
+      <ErrorBanner problem={problem} onDismiss={() => setProblem(null)} />
+
+      <nav className="tabs-bar" role="tablist" aria-label="Workspace Views">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'compliance'}
+          className={`tab-btn${activeTab === 'compliance' ? ' active' : ''}`}
+          onClick={() => setActiveTab('compliance')}
+        >
+          Compliance Console
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'support'}
+          className={`tab-btn${activeTab === 'support' ? ' active' : ''}`}
+          onClick={() => setActiveTab('support')}
+        >
+          Support Query
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'leak-check'}
+          className={`tab-btn${activeTab === 'leak-check' ? ' active' : ''}`}
+          onClick={() => setActiveTab('leak-check')}
+        >
+          Leak-Check Demo
+        </button>
+      </nav>
+
+      {activeTab === 'compliance' && (
+        <ComplianceConsole
+          client={client}
+          actorContext={actorContext}
+          onError={setProblem}
+          onPoliciesLoaded={setPolicies}
+        />
+      )}
+
+      {activeTab === 'support' && (
+        <SupportQuery
+          client={client}
+          actorContext={actorContext}
+          merchants={merchants}
+          onError={setProblem}
+        />
+      )}
+
+      {activeTab === 'leak-check' && (
+        <LeakCheckDemo
+          client={client}
+          actorContext={actorContext}
+          policies={policies}
+          onPolicyUpdated={refreshPolicies}
+          onError={setProblem}
+        />
+      )}
     </main>
   );
 }
