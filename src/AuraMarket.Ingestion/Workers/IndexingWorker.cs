@@ -1,5 +1,4 @@
 using AuraMarket.Contracts;
-using AuraMarket.Governance.Services;
 using AuraMarket.Ingestion.Abstractions;
 using AuraMarket.Ingestion.Entities;
 using Microsoft.Extensions.DependencyInjection;
@@ -157,7 +156,7 @@ public sealed class IndexingWorker : BackgroundService
     {
         try
         {
-            if (!string.Equals(item.EventType, PolicyGovernanceService.VersionApprovedEventType, StringComparison.Ordinal))
+            if (!string.Equals(item.EventType, OutboxEventTypes.VersionApproved, StringComparison.Ordinal))
             {
                 _logger.LogWarning(
                     "Skipping unknown outbox event type '{EventType}' for outbox {OutboxId}.",

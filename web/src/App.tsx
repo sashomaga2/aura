@@ -16,11 +16,13 @@ export function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('compliance');
   const [problem, setProblem] = useState<ProblemDetails | null>(null);
   const [policies, setPolicies] = useState<PolicyDto[]>([]);
+  const [activeMerchants, setActiveMerchants] = useState<string[]>([]);
 
   const actorRef = useRef(actorContext);
   actorRef.current = actorContext;
   const isMountedRef = useRef(true);
   const refreshSeqRef = useRef(0);
+  const merchantsSeqRef = useRef(0);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -65,15 +67,31 @@ export function App() {
     }
   }, [client]);
 
+  const refreshActiveMerchants = useCallback(async () => {
+    const seq = ++merchantsSeqRef.current;
+    try {
+      const list = await client.listActiveMerchants();
+      if (isMountedRef.current && seq === merchantsSeqRef.current) {
+        setActiveMerchants(list);
+      }
+    } catch (err) {
+      if (isMountedRef.current && seq === merchantsSeqRef.current) {
+        setProblem(toProblemDetails(err));
+      }
+    }
+  }, [client]);
+
   useEffect(() => {
-    if (activeTab !== 'compliance') {
+    if (activeTab === 'leak-check') {
       void refreshPolicies();
     }
   }, [activeTab, refreshPolicies]);
 
-  const merchants = useMemo(() => {
-    return Array.from(new Set(policies.map((p) => p.merchantId))).sort();
-  }, [policies]);
+  useEffect(() => {
+    if (activeTab === 'support') {
+      void refreshActiveMerchants();
+    }
+  }, [activeTab, actorContext, refreshActiveMerchants]);
 
   return (
     <main className="shell">
@@ -134,7 +152,7 @@ export function App() {
         <SupportQuery
           client={client}
           actorContext={actorContext}
-          merchants={merchants}
+          merchants={activeMerchants}
           onError={setProblem}
         />
       )}

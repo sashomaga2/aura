@@ -113,6 +113,9 @@ public sealed class ActiveVersionGuardTests
             int topK,
             CancellationToken ct = default) =>
             Task.FromResult<IReadOnlyList<RetrievedChunk>>([]);
+
+        public Task<IReadOnlyList<string>> GetActiveMerchantsAsync(CancellationToken ct = default) =>
+            Task.FromResult<IReadOnlyList<string>>([]);
     }
 
     private sealed class SpyChatProvider : IChatProvider

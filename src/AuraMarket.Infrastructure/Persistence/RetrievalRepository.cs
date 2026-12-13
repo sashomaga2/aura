@@ -223,6 +223,28 @@ public sealed class RetrievalRepository : IRetrievalRepository
         }, ct);
     }
 
+    public async Task<IReadOnlyList<string>> GetActiveMerchantsAsync(CancellationToken ct = default)
+    {
+        return await ExecuteWithConnectionAsync(async (conn, tx, token) =>
+        {
+            const string sql = """
+                SELECT DISTINCT merchant_id
+                FROM active_policy_versions
+                ORDER BY merchant_id ASC;
+                """;
+
+            await using var cmd = new NpgsqlCommand(sql, conn, tx);
+            var merchants = new List<string>();
+            await using var reader = await cmd.ExecuteReaderAsync(token);
+            while (await reader.ReadAsync(token))
+            {
+                merchants.Add(reader.GetString(0));
+            }
+
+            return (IReadOnlyList<string>)merchants;
+        }, ct);
+    }
+
     private async Task<T> ExecuteWithConnectionAsync<T>(
         Func<NpgsqlConnection, NpgsqlTransaction?, CancellationToken, Task<T>> action,
         CancellationToken ct)

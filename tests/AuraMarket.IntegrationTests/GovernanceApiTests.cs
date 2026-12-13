@@ -736,12 +736,12 @@ public sealed class GovernanceApiTests : IClassFixture<PostgresFixture>
             await db.SaveChangesAsync();
         }
 
-        // GET /api/policies?merchantId=... as SupportAgent
+        // GET /api/policies?merchantId=... as Merchant
         using var listReq = CreateRequest(
             HttpMethod.Get,
             $"/api/policies?merchantId={Uri.EscapeDataString(merchantId)}",
-            ActorRole.SupportAgent,
-            "agent.bob");
+            ActorRole.Merchant,
+            "merchant.alice");
         using var listRes = await _client.SendAsync(listReq);
         Assert.Equal(HttpStatusCode.OK, listRes.StatusCode);
         var list = await listRes.Content.ReadFromJsonAsync<List<PolicyDto>>(JsonOptions);
@@ -918,8 +918,8 @@ public sealed class GovernanceApiTests : IClassFixture<PostgresFixture>
         using var missingPolicyReq = CreateRequest(
             HttpMethod.Get,
             $"/api/policies/{Guid.NewGuid()}",
-            ActorRole.SupportAgent,
-            "agent.bob");
+            ActorRole.ComplianceOfficer,
+            "officer.ivanova");
         using var missingPolicyRes = await _client.SendAsync(missingPolicyReq);
         using (await AssertProblemDetailsAsync(
                    missingPolicyRes,
@@ -932,8 +932,8 @@ public sealed class GovernanceApiTests : IClassFixture<PostgresFixture>
         using var badGuidReq = CreateRequest(
             HttpMethod.Get,
             "/api/policies/not-a-guid",
-            ActorRole.SupportAgent,
-            "agent.bob");
+            ActorRole.ComplianceOfficer,
+            "officer.ivanova");
         using var badGuidRes = await _client.SendAsync(badGuidReq);
         using (var doc = await AssertProblemDetailsAsync(
                    badGuidRes,
@@ -960,5 +960,135 @@ public sealed class GovernanceApiTests : IClassFixture<PostgresFixture>
         // OpenAPI stays unauthenticated
         using var openApiRes = await _client.GetAsync("/openapi/v1.json");
         Assert.Equal(HttpStatusCode.OK, openApiRes.StatusCode);
+    }
+
+    [Fact]
+    public async Task SupportAgent_Receives403Forbidden_OnGovernanceReadEndpoints()
+    {
+        var merchantId = UniqueMerchant();
+        var v1 = await CreatePolicyViaApiAsync(merchantId, PolicyType.Return, "Draft content hidden from support");
+
+        using (var listReq = CreateRequest(HttpMethod.Get, "/api/policies", ActorRole.SupportAgent, "agent.bob"))
+        using (var listRes = await _client.SendAsync(listReq))
+        using (await AssertProblemDetailsAsync(listRes, HttpStatusCode.Forbidden, ProblemDetailsConstants.ForbiddenErrorType))
+        {
+        }
+
+        using (var detailReq = CreateRequest(HttpMethod.Get, $"/api/policies/{v1.PolicyId}", ActorRole.SupportAgent, "agent.bob"))
+        using (var detailRes = await _client.SendAsync(detailReq))
+        using (await AssertProblemDetailsAsync(detailRes, HttpStatusCode.Forbidden, ProblemDetailsConstants.ForbiddenErrorType))
+        {
+        }
+
+        using (var diffReq = CreateRequest(HttpMethod.Get, $"/api/policies/{v1.PolicyId}/versions/{v1.Id}/diff", ActorRole.SupportAgent, "agent.bob"))
+        using (var diffRes = await _client.SendAsync(diffReq))
+        using (await AssertProblemDetailsAsync(diffRes, HttpStatusCode.Forbidden, ProblemDetailsConstants.ForbiddenErrorType))
+        {
+        }
+    }
+
+    [Fact]
+    public async Task ThreeActorFourEyes_DeniesAuthorEditorAndSubmitter_AllowsIndependentOfficer()
+    {
+        var merchantId = UniqueMerchant();
+        var v1 = await CreatePolicyViaApiAsync(merchantId, PolicyType.Return, "Initial draft", actor: "merchant.alice");
+
+        using (var editReq = CreateRequest(
+                   HttpMethod.Put,
+                   $"/api/versions/{v1.Id}",
+                   ActorRole.Merchant,
+                   "merchant.bob",
+                   new UpdateDraftRequest("Edited draft by Bob")))
+        using (var editRes = await _client.SendAsync(editReq))
+        {
+            Assert.Equal(HttpStatusCode.OK, editRes.StatusCode);
+        }
+
+        await SubmitVersionViaApiAsync(v1.Id, actor: "merchant.carol", reason: "Submitted by Carol");
+
+        foreach (var blockedActor in new[] { "merchant.bob", "MERCHANT.CAROL", "merchant.alice" })
+        {
+            using var approveReq = CreateRequest(
+                HttpMethod.Post,
+                $"/api/versions/{v1.Id}/approve",
+                ActorRole.ComplianceOfficer,
+                blockedActor,
+                new DecisionRequest("Should be blocked"));
+            using var approveRes = await _client.SendAsync(approveReq);
+            using (await AssertProblemDetailsAsync(
+                       approveRes,
+                       HttpStatusCode.Forbidden,
+                       ProblemDetailsConstants.ForbiddenErrorType))
+            {
+            }
+        }
+
+        using (var daveReq = CreateRequest(
+                   HttpMethod.Post,
+                   $"/api/versions/{v1.Id}/approve",
+                   ActorRole.ComplianceOfficer,
+                   "officer.dave",
+                   new DecisionRequest("Approved by Dave")))
+        using (var daveRes = await _client.SendAsync(daveReq))
+        {
+            Assert.Equal(HttpStatusCode.OK, daveRes.StatusCode);
+            var approved = await daveRes.Content.ReadFromJsonAsync<VersionDto>(JsonOptions);
+            Assert.NotNull(approved);
+            Assert.Equal(PolicyState.ApprovedIndexing, approved.State);
+            Assert.Equal("officer.dave", approved.ApprovedBy);
+        }
+
+        using var detailReq = CreateRequest(
+            HttpMethod.Get,
+            $"/api/policies/{v1.PolicyId}",
+            ActorRole.ComplianceOfficer,
+            "officer.dave");
+        using var detailRes = await _client.SendAsync(detailReq);
+        Assert.Equal(HttpStatusCode.OK, detailRes.StatusCode);
+        var detail = await detailRes.Content.ReadFromJsonAsync<PolicyDto>(JsonOptions);
+        Assert.NotNull(detail);
+
+        var deniedAudits = detail.AuditEvents.Where(a => a.Action == "ApprovalDenied").ToList();
+        Assert.Equal(3, deniedAudits.Count);
+        Assert.Contains(deniedAudits, a => a.Actor == "merchant.bob");
+        Assert.Contains(deniedAudits, a => a.Actor == "MERCHANT.CAROL");
+        Assert.Contains(deniedAudits, a => a.Actor == "merchant.alice");
+    }
+
+    [Fact]
+    public async Task PolicyAuditEvents_AreAppendOnly_AndCannotBeOrphanedByPolicyDelete()
+    {
+        var merchantId = UniqueMerchant();
+        var v1 = await CreatePolicyViaApiAsync(merchantId, PolicyType.Warranty, "Audit append-only test");
+
+        await using var conn = new Npgsql.NpgsqlConnection(_fixture.ConnectionString);
+        await conn.OpenAsync();
+
+        await using (var updateCmd = new Npgsql.NpgsqlCommand(
+            "UPDATE policy_audit_events SET reason = 'tampered' WHERE policy_id = @policyId;",
+            conn))
+        {
+            updateCmd.Parameters.AddWithValue("policyId", v1.PolicyId);
+            var ex = await Assert.ThrowsAsync<Npgsql.PostgresException>(() => updateCmd.ExecuteNonQueryAsync());
+            Assert.Equal("23001", ex.SqlState);
+        }
+
+        await using (var deleteAuditCmd = new Npgsql.NpgsqlCommand(
+            "DELETE FROM policy_audit_events WHERE policy_id = @policyId;",
+            conn))
+        {
+            deleteAuditCmd.Parameters.AddWithValue("policyId", v1.PolicyId);
+            var ex = await Assert.ThrowsAsync<Npgsql.PostgresException>(() => deleteAuditCmd.ExecuteNonQueryAsync());
+            Assert.Equal("23001", ex.SqlState);
+        }
+
+        await using (var deletePolicyCmd = new Npgsql.NpgsqlCommand(
+            "DELETE FROM policies WHERE id = @policyId;",
+            conn))
+        {
+            deletePolicyCmd.Parameters.AddWithValue("policyId", v1.PolicyId);
+            var ex = await Assert.ThrowsAsync<Npgsql.PostgresException>(() => deletePolicyCmd.ExecuteNonQueryAsync());
+            Assert.Equal("23503", ex.SqlState);
+        }
     }
 }

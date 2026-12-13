@@ -279,6 +279,9 @@ public sealed class PolicyQueryServiceTests
             LastTopK = topK;
             return Task.FromResult(searchResults);
         }
+
+        public Task<IReadOnlyList<string>> GetActiveMerchantsAsync(CancellationToken ct = default) =>
+            Task.FromResult<IReadOnlyList<string>>([]);
     }
 
     private sealed class SpyAuditLogger : ISecurityAuditLogger

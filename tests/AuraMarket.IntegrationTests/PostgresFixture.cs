@@ -31,6 +31,7 @@ public sealed class PostgresFixture : WebApplicationFactory<Program>, IAsyncLife
         // ConfigureAppConfiguration runs too late (during builder.Build()).
         builder.UseSetting("ConnectionStrings:DefaultConnection", _postgres.GetConnectionString());
         builder.UseSetting("Worker:Enabled", "false");
+        builder.UseSetting("Database:AutoMigrateAndSeed", "true");
     }
 
     public async Task InitializeAsync()

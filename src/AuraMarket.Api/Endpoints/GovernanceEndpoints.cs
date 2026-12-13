@@ -25,7 +25,7 @@ public static class GovernanceEndpoints
                 var result = await repository.ListPoliciesAsync(merchantId, ct);
                 return Results.Ok(result);
             })
-            .RequireRoles(ActorRole.Merchant, ActorRole.ComplianceOfficer, ActorRole.SupportAgent);
+            .RequireRoles(ActorRole.Merchant, ActorRole.ComplianceOfficer);
 
         policies.MapGet("/{policyId}", async (
                 Guid policyId,
@@ -36,7 +36,7 @@ public static class GovernanceEndpoints
                     ?? throw new NotFoundException($"Policy '{policyId}' was not found.");
                 return Results.Ok(policy);
             })
-            .RequireRoles(ActorRole.Merchant, ActorRole.ComplianceOfficer, ActorRole.SupportAgent);
+            .RequireRoles(ActorRole.Merchant, ActorRole.ComplianceOfficer);
 
         policies.MapGet("/{policyId}/versions/{versionId}/diff", async (
                 Guid policyId,
@@ -62,7 +62,7 @@ public static class GovernanceEndpoints
                     active?.VersionNumber,
                     lines));
             })
-            .RequireRoles(ActorRole.Merchant, ActorRole.ComplianceOfficer, ActorRole.SupportAgent);
+            .RequireRoles(ActorRole.Merchant, ActorRole.ComplianceOfficer);
 
         policies.MapPost("/", async (
                 HttpContext httpContext,

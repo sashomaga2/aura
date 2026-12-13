@@ -14,6 +14,8 @@ public sealed class PolicyVersion
     public PolicyState State { get; set; }
     public string Content { get; set; } = string.Empty;
     public string Author { get; set; } = string.Empty;
+    public string? LastEditedBy { get; set; }
+    public string? SubmittedBy { get; set; }
     public string? ApprovedBy { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
 

@@ -16,7 +16,7 @@ public sealed class PolicyGovernanceService(IGovernanceRepository repository, IC
     public const int MaxContentLength = 50_000;
     public const int MaxActorLength = 128;
     public const int MaxMerchantIdLength = 128;
-    public const string VersionApprovedEventType = "VersionApproved";
+    public const string VersionApprovedEventType = OutboxEventTypes.VersionApproved;
     public const string FourEyesViolationMessage = "Four-eyes violation: author cannot approve own version";
 
     private readonly IGovernanceRepository _repository = repository ?? throw new ArgumentNullException(nameof(repository));
@@ -150,6 +150,7 @@ public sealed class PolicyGovernanceService(IGovernanceRepository repository, IC
         }
 
         version.Content = content;
+        version.LastEditedBy = actor.Trim();
         await _repository.SaveChangesAsync(ct);
 
         return version;
@@ -203,7 +204,7 @@ public sealed class PolicyGovernanceService(IGovernanceRepository repository, IC
         var normalizedActor = actor.Trim();
         var now = _clock.UtcNow;
 
-        if (string.Equals(version.Author.Trim(), normalizedActor, StringComparison.OrdinalIgnoreCase))
+        if (IsFourEyesRestrictedActor(version, normalizedActor))
         {
             var deniedAudit = CreateAuditEvent(
                 version.PolicyId,
@@ -301,12 +302,17 @@ public sealed class PolicyGovernanceService(IGovernanceRepository repository, IC
         var fromState = version.State;
         VersionStateMachine.EnsureTransition(fromState, targetState);
 
+        var normalizedActor = actor.Trim();
         version.State = targetState;
+        if (targetState == PolicyState.InReview)
+        {
+            version.SubmittedBy = normalizedActor;
+        }
 
         var audit = CreateAuditEvent(
             version.PolicyId,
             version.Id,
-            actor.Trim(),
+            normalizedActor,
             role,
             action,
             fromState,
@@ -369,6 +375,14 @@ public sealed class PolicyGovernanceService(IGovernanceRepository repository, IC
             Reason = reason,
             CreatedAt = createdAt
         };
+
+    private static bool IsFourEyesRestrictedActor(PolicyVersion version, string normalizedActor)
+    {
+        string?[] participants = [version.Author, version.LastEditedBy, version.SubmittedBy];
+        return participants.Any(participant =>
+            !string.IsNullOrWhiteSpace(participant) &&
+            string.Equals(participant.Trim(), normalizedActor, StringComparison.OrdinalIgnoreCase));
+    }
 
     private static string? NormalizeReason(string? reason) =>
         string.IsNullOrWhiteSpace(reason) ? null : reason.Trim();

@@ -720,6 +720,49 @@ public sealed class IsolationIntegrationTests : IClassFixture<PostgresFixture>
         Assert.False(string.IsNullOrWhiteSpace(audit.Reason));
     }
 
+    [Fact]
+    public async Task GetActiveMerchants_AsSupportAgent_ReturnsOnlyMerchantsWithActivePolicy()
+    {
+        var activeMerchant = UniqueMerchant();
+        var activeV1 = await CreateDraftPolicyAsync(
+            activeMerchant,
+            PolicyType.Return,
+            "# Return Policy\n\nActive merchant return terms within 30 days.");
+        await SubmitAsync(activeV1.Id);
+        await ApproveAsync(activeV1.Id, actor: "officer.ivanova");
+        Assert.True(await RunWorkerCycleAsync() >= 1);
+
+        var draftOnlyMerchant = UniqueMerchant();
+        await CreateDraftPolicyAsync(
+            draftOnlyMerchant,
+            PolicyType.Return,
+            "# Draft Only\n\nUnreleased merchant policy.");
+
+        var revokedOnlyMerchant = UniqueMerchant();
+        var revokedV1 = await CreateDraftPolicyAsync(
+            revokedOnlyMerchant,
+            PolicyType.Warranty,
+            "# Revoked Only\n\nRevoked merchant warranty.");
+        await SubmitAsync(revokedV1.Id);
+        await ApproveAsync(revokedV1.Id, actor: "officer.ivanova");
+        Assert.True(await RunWorkerCycleAsync() >= 1);
+        await RevokeAsync(revokedV1.Id);
+
+        using var req = CreateRequest(
+            HttpMethod.Get,
+            "/api/merchants",
+            ActorRole.SupportAgent,
+            "agent.bob");
+        using var res = await _client.SendAsync(req);
+        Assert.Equal(HttpStatusCode.OK, res.StatusCode);
+
+        var merchants = await res.Content.ReadFromJsonAsync<List<string>>(JsonOptions);
+        Assert.NotNull(merchants);
+        Assert.Contains(activeMerchant, merchants);
+        Assert.DoesNotContain(draftOnlyMerchant, merchants);
+        Assert.DoesNotContain(revokedOnlyMerchant, merchants);
+    }
+
     private sealed class SpyEmbeddingProvider : IEmbeddingProvider
     {
         public int Calls { get; private set; }
@@ -754,6 +797,9 @@ public sealed class IsolationIntegrationTests : IClassFixture<PostgresFixture>
             SearchCalls++;
             throw new InvalidOperationException("Vector search must not be invoked when Layer 0 blocks a query.");
         }
+
+        public Task<IReadOnlyList<string>> GetActiveMerchantsAsync(CancellationToken ct = default) =>
+            Task.FromResult<IReadOnlyList<string>>([]);
     }
 
     private sealed class SpyChatProvider : IChatProvider

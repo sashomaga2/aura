@@ -54,6 +54,7 @@ export function toProblemDetails(error: unknown): ProblemDetails {
 
 export interface AuraApiClient {
   getHealth(): Promise<HealthResponse>;
+  listActiveMerchants(actorOverride?: ActorContext): Promise<string[]>;
   listPolicies(merchantId?: string, actorOverride?: ActorContext): Promise<PolicyDto[]>;
   getPolicy(policyId: string, actorOverride?: ActorContext): Promise<PolicyDto>;
   getVersionDiff(policyId: string, versionId: string, actorOverride?: ActorContext): Promise<DiffDto>;
@@ -175,6 +176,10 @@ export function createApiClient(getActorContext: () => ActorContext): AuraApiCli
   return {
     getHealth() {
       return requestJson<HealthResponse>('/health', { includeActorHeaders: false });
+    },
+
+    listActiveMerchants(actorOverride?: ActorContext) {
+      return requestJson<string[]>('/api/merchants', {}, actorOverride);
     },
 
     listPolicies(merchantId?: string, actorOverride?: ActorContext) {

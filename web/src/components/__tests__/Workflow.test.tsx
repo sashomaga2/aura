@@ -101,6 +101,7 @@ function createMockClient(overrides: Partial<AuraApiClient> = {}): AuraApiClient
   const defaultPolicy = makePolicy();
   return {
     getHealth: vi.fn().mockResolvedValue({ status: 'ok', database: 'connected' }),
+    listActiveMerchants: vi.fn().mockResolvedValue(['m_techzone']),
     listPolicies: vi.fn().mockResolvedValue([defaultPolicy]),
     getPolicy: vi.fn().mockResolvedValue(defaultPolicy),
     getVersionDiff: vi.fn().mockResolvedValue(makeDiff()),
@@ -171,6 +172,27 @@ describe('AuraMarket API client', () => {
     expect(problemErr.problem.title).toBe('Forbidden');
     expect(problemErr.problem.detail).toBe('Four-eyes violation: author cannot approve own version');
     expect(problemErr.problem.errors).toEqual({ actor: ['Author cannot approve own version.'] });
+  });
+
+  it('fetches active merchants via GET /api/merchants with actor headers', async () => {
+    const actor: ActorContext = { role: 'SupportAgent', actor: 'agent.bob' };
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify(['m_homestyle', 'm_techzone']), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+
+    const client = createApiClient(() => actor);
+    const merchants = await client.listActiveMerchants();
+
+    expect(merchants).toEqual(['m_homestyle', 'm_techzone']);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe('/api/merchants');
+    const headers = new Headers(init?.headers);
+    expect(headers.get('X-Aura-Role')).toBe('SupportAgent');
+    expect(headers.get('X-Aura-Actor')).toBe('agent.bob');
   });
 
   it('allows switching role and customizing actor via RoleSwitcher', async () => {
@@ -883,6 +905,12 @@ describe('AuraMarket AURA-7 Workflows', () => {
           headers: { 'Content-Type': 'application/json' },
         });
       }
+      if (url === '/api/merchants') {
+        return new Response(JSON.stringify(['m_urbanwear']), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
       if (url === '/api/policies') {
         return new Response(JSON.stringify(allPolicies), {
           status: 200,
@@ -935,13 +963,110 @@ describe('AuraMarket AURA-7 Workflows', () => {
 
     await user.click(screen.getByRole('tab', { name: /Support Query/i }));
     const supportMerchantSelect = screen.getByLabelText(/Merchant Filter/i);
-    expect(within(supportMerchantSelect).getByRole('option', { name: 'm_techzone' })).toBeInTheDocument();
-    expect(within(supportMerchantSelect).getByRole('option', { name: 'm_homestyle' })).toBeInTheDocument();
-    expect(within(supportMerchantSelect).getByRole('option', { name: 'm_urbanwear' })).toBeInTheDocument();
+    expect(
+      await within(supportMerchantSelect).findByRole('option', { name: 'm_urbanwear' })
+    ).toBeInTheDocument();
+    expect(
+      within(supportMerchantSelect).queryByRole('option', { name: 'm_techzone' })
+    ).not.toBeInTheDocument();
+    expect(
+      within(supportMerchantSelect).queryByRole('option', { name: 'm_homestyle' })
+    ).not.toBeInTheDocument();
 
     await user.click(screen.getByRole('tab', { name: /Leak-Check Demo/i }));
     const demoPolicySelect = screen.getByLabelText(/Demo Policy/i);
     expect(within(demoPolicySelect).getByRole('option', { name: /m_techzone · Return/i })).toBeInTheDocument();
     expect(within(demoPolicySelect).getByRole('option', { name: /m_homestyle · Return/i })).toBeInTheDocument();
+  });
+
+  it('App_SupportQueryTabAsSupportAgent_CallsListActiveMerchantsNeverListPolicies_AndRefreshesOnActorChange', async () => {
+    const user = userEvent.setup();
+    const calls: Array<{ url: string; role: string | null; actor: string | null }> = [];
+    let activeTabRequestsStarted = false;
+    const callsOnSupportTab: string[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = new Headers(init?.headers);
+      calls.push({
+        url,
+        role: headers.get('X-Aura-Role'),
+        actor: headers.get('X-Aura-Actor'),
+      });
+      if (activeTabRequestsStarted) {
+        callsOnSupportTab.push(url);
+      }
+
+      if (url === '/health') {
+        return new Response(JSON.stringify({ status: 'ok', database: 'connected' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url === '/api/merchants') {
+        return new Response(JSON.stringify(['m_techzone', 'm_urbanwear']), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.startsWith('/api/policies')) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ title: 'Not found', status: 404 }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/problem+json' },
+      });
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(calls.some((c) => c.url === '/api/policies')).toBe(true);
+    });
+
+    activeTabRequestsStarted = true;
+
+    await user.click(screen.getByRole('button', { name: /SupportAgent \(agent\.bob\)/i }));
+    await user.click(screen.getByRole('tab', { name: /Support Query/i }));
+
+    const supportMerchantSelect = screen.getByLabelText(/Merchant Filter/i);
+    expect(
+      await within(supportMerchantSelect).findByRole('option', { name: 'm_techzone' })
+    ).toBeInTheDocument();
+    expect(
+      within(supportMerchantSelect).getByRole('option', { name: 'm_urbanwear' })
+    ).toBeInTheDocument();
+
+    expect(
+      calls.some(
+        (c) =>
+          c.url === '/api/merchants' &&
+          c.role === 'SupportAgent' &&
+          c.actor === 'agent.bob'
+      )
+    ).toBe(true);
+
+    // Changing actor on Support Query refreshes active merchants and never calls /api/policies
+    const callsOnSupportBeforeActorChange = callsOnSupportTab.length;
+    const actorInput = screen.getByLabelText(/Actor ID/i);
+    fireEvent.change(actorInput, { target: { value: 'agent.carol' } });
+
+    await waitFor(() => {
+      expect(
+        calls.some(
+          (c) =>
+            c.url === '/api/merchants' &&
+            c.role === 'SupportAgent' &&
+            c.actor === 'agent.carol'
+        )
+      ).toBe(true);
+    });
+
+    const supportTabUrls = callsOnSupportTab.slice(callsOnSupportBeforeActorChange);
+    expect(supportTabUrls).toContain('/api/merchants');
+    expect(callsOnSupportTab.filter((u) => u.startsWith('/api/policies'))).toHaveLength(0);
   });
 });

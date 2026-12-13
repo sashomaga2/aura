@@ -11,6 +11,7 @@ public sealed class OutboxMessage
     public Guid VersionId { get; set; }
     public int Attempts { get; set; }
     public DateTimeOffset? LockedUntil { get; set; }
+    public Guid? LeaseToken { get; set; }
     public DateTimeOffset NextAttemptAt { get; set; }
     public DateTimeOffset? ProcessedAt { get; set; }
     public string? LastError { get; set; }

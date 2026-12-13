@@ -177,6 +177,46 @@ public sealed class PolicyGovernanceServiceTests
     }
 
     [Fact]
+    public async Task Approve_ThreeActorFourEyes_DeniesAuthorEditorAndSubmitter_AllowsIndependentOfficer()
+    {
+        var (service, repo, clock) = CreateSut();
+        var version = await service.CreatePolicyAsync("m_test", PolicyType.Return, "Initial draft", "  merchant.alice  ", CancellationToken.None);
+        Assert.Null(version.LastEditedBy);
+        Assert.Null(version.SubmittedBy);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await service.UpdateDraftContentAsync(version.Id, "Edited draft", "  merchant.bob  ", CancellationToken.None);
+        Assert.Equal("merchant.bob", version.LastEditedBy);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await service.SubmitForReviewAsync(version.Id, "  merchant.carol  ", "Ready for compliance", CancellationToken.None);
+        Assert.Equal("merchant.carol", version.SubmittedBy);
+
+        foreach (var restrictedApprover in new[] { "MERCHANT.ALICE", "merchant.bob", "MERCHANT.BOB", "merchant.carol", "MERCHANT.CAROL" })
+        {
+            clock.Advance(TimeSpan.FromMinutes(1));
+            await Assert.ThrowsAsync<ForbiddenException>(() =>
+                service.ApproveAsync(version.Id, restrictedApprover, "Attempt self/participant approve", CancellationToken.None));
+
+            var current = repo.GetVersion(version.Id)!;
+            Assert.Equal(PolicyState.InReview, current.State);
+            Assert.Null(current.ApprovedBy);
+            Assert.Empty(repo.OutboxMessages);
+
+            var deniedAudit = repo.AuditEvents.Last();
+            Assert.Equal("ApprovalDenied", deniedAudit.Action);
+            Assert.Equal(restrictedApprover, deniedAudit.Actor);
+            Assert.Equal(PolicyState.InReview, deniedAudit.FromState);
+            Assert.Equal(PolicyState.InReview, deniedAudit.ToState);
+        }
+
+        clock.Advance(TimeSpan.FromMinutes(1));
+        var approved = await service.ApproveAsync(version.Id, "officer.dave", "Independent approval", CancellationToken.None);
+
+        Assert.Equal(PolicyState.ApprovedIndexing, approved.State);
+        Assert.Equal("officer.dave", approved.ApprovedBy);
+        Assert.Single(repo.OutboxMessages);
+    }
+
+    [Fact]
     public async Task Withdraw_FromDraftAndInReview_TransitionsToWithdrawn_AndAllowsNewDraft()
     {
         var (service, _, _) = CreateSut();

@@ -17,4 +17,6 @@ public interface IRetrievalRepository
         string? merchantId,
         int topK,
         CancellationToken ct = default);
+
+    Task<IReadOnlyList<string>> GetActiveMerchantsAsync(CancellationToken ct = default);
 }

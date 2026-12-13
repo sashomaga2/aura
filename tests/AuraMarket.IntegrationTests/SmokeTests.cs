@@ -6,9 +6,11 @@ using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using AuraMarket.Contracts;
 using AuraMarket.Infrastructure.Persistence;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
 
 namespace AuraMarket.IntegrationTests;
 
@@ -108,6 +110,56 @@ public sealed partial class SmokeTests : IClassFixture<PostgresFixture>
             Assert.Contains(expectedTerm, payload.Answer, StringComparison.OrdinalIgnoreCase);
             Assert.NotEmpty(payload.Citations);
             Assert.All(payload.Citations, c => Assert.Equal(merchantId, c.MerchantId));
+        }
+    }
+
+    [Fact]
+    public async Task Startup_InProductionWithoutAutoMigrateFlag_DoesNotRunMigrationsOrSeed()
+    {
+        var tempDbName = $"auramarket_prod_gate_{Guid.NewGuid():N}";
+        var baseCsb = new NpgsqlConnectionStringBuilder(_fixture.ConnectionString);
+        var adminCsb = new NpgsqlConnectionStringBuilder(_fixture.ConnectionString) { Database = "postgres" };
+        var tempCsb = new NpgsqlConnectionStringBuilder(_fixture.ConnectionString) { Database = tempDbName };
+
+        await using (var adminConn = new NpgsqlConnection(adminCsb.ConnectionString))
+        {
+            await adminConn.OpenAsync();
+            await using var createCmd = new NpgsqlCommand($"CREATE DATABASE \"{tempDbName}\";", adminConn);
+            await createCmd.ExecuteNonQueryAsync();
+        }
+
+        try
+        {
+            using var prodFactory = _fixture.WithWebHostBuilder(builder =>
+            {
+                builder.UseEnvironment("Production");
+                builder.UseSetting("ConnectionStrings:DefaultConnection", tempCsb.ConnectionString);
+                builder.UseSetting("Database:AutoMigrateAndSeed", "false");
+                builder.UseSetting("Worker:Enabled", "false");
+            });
+
+            using var prodClient = prodFactory.CreateClient();
+            using var healthRes = await prodClient.GetAsync("/health");
+            Assert.Equal(HttpStatusCode.OK, healthRes.StatusCode);
+
+            await using var tempConn = new NpgsqlConnection(tempCsb.ConnectionString);
+            await tempConn.OpenAsync();
+            await using var countCmd = new NpgsqlCommand(
+                "SELECT COUNT(*)::int FROM information_schema.tables WHERE table_schema = 'public';",
+                tempConn);
+            var tableCount = (int)(await countCmd.ExecuteScalarAsync() ?? -1);
+            Assert.Equal(0, tableCount);
+        }
+        finally
+        {
+            await using var adminConn = new NpgsqlConnection(adminCsb.ConnectionString);
+            await adminConn.OpenAsync();
+            await using var terminateCmd = new NpgsqlCommand(
+                $"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{tempDbName}' AND pid <> pg_backend_pid();",
+                adminConn);
+            await terminateCmd.ExecuteNonQueryAsync();
+            await using var dropCmd = new NpgsqlCommand($"DROP DATABASE IF EXISTS \"{tempDbName}\";", adminConn);
+            await dropCmd.ExecuteNonQueryAsync();
         }
     }
 

@@ -73,6 +73,8 @@ public sealed class AuraMarketDbContext : DbContext
                 .IsRequired();
             entity.Property(v => v.Content).HasColumnName("content").IsRequired();
             entity.Property(v => v.Author).HasColumnName("author").HasMaxLength(128).IsRequired();
+            entity.Property(v => v.LastEditedBy).HasColumnName("last_edited_by").HasMaxLength(128);
+            entity.Property(v => v.SubmittedBy).HasColumnName("submitted_by").HasMaxLength(128);
             entity.Property(v => v.ApprovedBy).HasColumnName("approved_by").HasMaxLength(128);
             entity.Property(v => v.CreatedAt)
                 .HasColumnName("created_at")
@@ -129,7 +131,7 @@ public sealed class AuraMarketDbContext : DbContext
                 .WithMany(p => p.AuditEvents)
                 .HasForeignKey(e => e.PolicyId)
                 .IsRequired(false)
-                .OnDelete(DeleteBehavior.Cascade);
+                .OnDelete(DeleteBehavior.Restrict);
 
             entity.HasIndex(e => new { e.PolicyId, e.CreatedAt })
                 .HasDatabaseName("ix_policy_audit_events_policy_created");
@@ -182,6 +184,7 @@ public sealed class AuraMarketDbContext : DbContext
             entity.Property(m => m.VersionId).HasColumnName("version_id").IsRequired();
             entity.Property(m => m.Attempts).HasColumnName("attempts").HasDefaultValue(0).IsRequired();
             entity.Property(m => m.LockedUntil).HasColumnName("locked_until");
+            entity.Property(m => m.LeaseToken).HasColumnName("lease_token");
             entity.Property(m => m.NextAttemptAt)
                 .HasColumnName("next_attempt_at")
                 .HasDefaultValueSql("now()")
