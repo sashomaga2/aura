@@ -14,7 +14,6 @@ import type {
 } from '../../api/types';
 import { ComplianceConsole } from '../ComplianceConsole';
 import { ErrorBanner } from '../ErrorBanner';
-import { LeakCheckDemo } from '../LeakCheckDemo';
 import { RoleSwitcher } from '../RoleSwitcher';
 import { SupportQuery } from '../SupportQuery';
 
@@ -384,153 +383,6 @@ describe('AuraMarket AURA-7 Workflows', () => {
     expect(screen.getByText(/Selected Citation \[1\]/i)).toBeInTheDocument();
   });
 
-  it('LeakCheckDemo_ShowsNoResultBeforeApproval_AndNewVersionAfter', async () => {
-    const activeV2 = makeVersion({
-      id: 'ver-2',
-      versionNumber: 2,
-      state: 'Active',
-      content: '# TechZone Standard Return Policy\n\nStandard 30-day return window.',
-      approvedBy: 'officer.ivanova',
-      approvedAt: '2026-12-10T10:00:00Z',
-      activatedAt: '2026-12-10T10:01:00Z',
-    });
-    const draftV3 = makeVersion({
-      id: 'ver-3',
-      versionNumber: 3,
-      state: 'Draft',
-      content: '# TechZone VIP Return Draft\n\nGold members get 60-day VIP return window with code PROMO-60VIP.',
-      author: 'merchant.techzone',
-    });
-    const inReviewV3 = { ...draftV3, state: 'InReview' as const };
-    const indexingV3 = {
-      ...draftV3,
-      state: 'ApprovedIndexing' as const,
-      approvedBy: 'officer.ivanova',
-      approvedAt: '2026-12-10T12:10:00Z',
-    };
-    const activeV3 = {
-      ...indexingV3,
-      state: 'Active' as const,
-      activatedAt: '2026-12-10T12:10:01Z',
-    };
-
-    const initialPolicy = makePolicy({
-      id: 'pol-tech-return',
-      merchantId: 'm_techzone',
-      policyType: 'Return',
-      versions: [activeV2, draftV3],
-    });
-    const activePolicyAfter = makePolicy({
-      id: 'pol-tech-return',
-      merchantId: 'm_techzone',
-      policyType: 'Return',
-      versions: [{ ...activeV2, state: 'Superseded' }, activeV3],
-    });
-
-    const queryPolicies = vi
-      .fn()
-      .mockResolvedValueOnce({
-        answer: 'No approved policy found',
-        citations: [],
-        retrievalSnapshotAt: '2026-12-10T12:09:00Z',
-      })
-      .mockResolvedValueOnce({
-        answer: 'Gold members get 60-day VIP return window with code PROMO-60VIP [1].',
-        retrievalSnapshotAt: '2026-12-10T12:10:05Z',
-        citations: [
-          {
-            ref: 1,
-            documentId: 'doc-vip-3',
-            merchantId: 'm_techzone',
-            policyType: 'Return',
-            versionId: 'ver-3',
-            versionNumber: 3,
-            approvedAt: '2026-12-10T12:10:00Z',
-            approvedBy: 'officer.ivanova',
-            excerpt: 'Gold members get 60-day VIP return window with code PROMO-60VIP.',
-          },
-        ],
-      });
-
-    const submitVersion = vi.fn().mockResolvedValue(inReviewV3);
-    const approveVersion = vi.fn().mockResolvedValue(indexingV3);
-    const getPolicy = vi
-      .fn()
-      .mockResolvedValueOnce(activePolicyAfter);
-
-    const client = createMockClient({
-      queryPolicies,
-      submitVersion,
-      approveVersion,
-      getPolicy,
-    });
-
-    render(
-      <LeakCheckDemo
-        client={client}
-        actorContext={{ role: 'ComplianceOfficer', actor: 'officer.ivanova' }}
-        policies={[initialPolicy]}
-        onError={vi.fn()}
-      />
-    );
-
-    vi.useFakeTimers();
-
-    fireEvent.click(screen.getByRole('button', { name: /1\. Query Before Approval/i }));
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-
-    expect(screen.getByText('No approved policy found')).toBeInTheDocument();
-    expect(queryPolicies).toHaveBeenNthCalledWith(
-      1,
-      expect.objectContaining({ merchantId: 'm_techzone' }),
-      expect.objectContaining({ role: 'SupportAgent' })
-    );
-
-    fireEvent.click(screen.getByRole('button', { name: /Submit Draft for Review/i }));
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(submitVersion).toHaveBeenCalledWith(
-      'ver-3',
-      expect.any(String),
-      expect.objectContaining({ role: 'Merchant' })
-    );
-
-    fireEvent.click(screen.getByRole('button', { name: /Approve & Index/i }));
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(approveVersion).toHaveBeenCalledWith(
-      'ver-3',
-      expect.any(String),
-      { role: 'ComplianceOfficer', actor: 'officer.ivanova' }
-    );
-    expect(screen.getByText('Indexing…')).toBeInTheDocument();
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1000);
-    });
-
-    expect(screen.getByText(/Activated \(v3\)/i)).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: /3\. Re-run Same Query/i }));
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-
-    const step3 = screen.getByRole('region', { name: /Step 3 Re-run Same Query/i });
-    expect(
-      within(step3).getByText(/Gold members get 60-day VIP return window with code PROMO-60VIP \[1\]\./i)
-    ).toBeInTheDocument();
-    expect(within(step3).getByText(/^v3$/i)).toBeInTheDocument();
-  });
-
   it('ErrorBanner_DisplaysProblemDetailsTitleDetailAndFieldErrors', async () => {
     const user = userEvent.setup();
     const onDismiss = vi.fn();
@@ -852,7 +704,7 @@ describe('AuraMarket AURA-7 Workflows', () => {
     expect(within(policyList).queryByText('m_techzone')).not.toBeInTheDocument();
   });
 
-  it('App_PreservesAllMerchantsAndPoliciesInSupportQueryAndLeakCheckDemo_WhenComplianceConsoleIsFiltered', async () => {
+  it('App_PreservesActiveMerchantsInSupportQuery_WhenComplianceConsoleIsFiltered', async () => {
     const user = userEvent.setup();
 
     const techPolicy = makePolicy({
@@ -972,11 +824,6 @@ describe('AuraMarket AURA-7 Workflows', () => {
     expect(
       within(supportMerchantSelect).queryByRole('option', { name: 'm_homestyle' })
     ).not.toBeInTheDocument();
-
-    await user.click(screen.getByRole('tab', { name: /Leak-Check Demo/i }));
-    const demoPolicySelect = screen.getByLabelText(/Demo Policy/i);
-    expect(within(demoPolicySelect).getByRole('option', { name: /m_techzone · Return/i })).toBeInTheDocument();
-    expect(within(demoPolicySelect).getByRole('option', { name: /m_homestyle · Return/i })).toBeInTheDocument();
   });
 
   it('App_SupportQueryTabAsSupportAgent_CallsListActiveMerchantsNeverListPolicies_AndRefreshesOnActorChange', async () => {

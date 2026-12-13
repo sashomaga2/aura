@@ -1,27 +1,24 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createApiClient, toProblemDetails } from './api/client';
-import { ROLE_PRESETS, type ActorContext, type PolicyDto, type ProblemDetails } from './api/types';
+import { ROLE_PRESETS, type ActorContext, type ProblemDetails } from './api/types';
 import { ComplianceConsole } from './components/ComplianceConsole';
 import { ErrorBanner } from './components/ErrorBanner';
-import { LeakCheckDemo } from './components/LeakCheckDemo';
 import { RoleSwitcher } from './components/RoleSwitcher';
 import { SupportQuery } from './components/SupportQuery';
 
 type HealthState = 'checking' | 'connected' | 'unavailable';
-type WorkspaceTab = 'compliance' | 'support' | 'leak-check';
+type WorkspaceTab = 'compliance' | 'support';
 
 export function App() {
   const [health, setHealth] = useState<HealthState>('checking');
   const [actorContext, setActorContext] = useState<ActorContext>(ROLE_PRESETS[0]);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('compliance');
   const [problem, setProblem] = useState<ProblemDetails | null>(null);
-  const [policies, setPolicies] = useState<PolicyDto[]>([]);
   const [activeMerchants, setActiveMerchants] = useState<string[]>([]);
 
   const actorRef = useRef(actorContext);
   actorRef.current = actorContext;
   const isMountedRef = useRef(true);
-  const refreshSeqRef = useRef(0);
   const merchantsSeqRef = useRef(0);
 
   useEffect(() => {
@@ -53,20 +50,6 @@ export function App() {
     };
   }, [client]);
 
-  const refreshPolicies = useCallback(async () => {
-    const seq = ++refreshSeqRef.current;
-    try {
-      const list = await client.listPolicies();
-      if (isMountedRef.current && seq === refreshSeqRef.current) {
-        setPolicies(list);
-      }
-    } catch (err) {
-      if (isMountedRef.current && seq === refreshSeqRef.current) {
-        setProblem(toProblemDetails(err));
-      }
-    }
-  }, [client]);
-
   const refreshActiveMerchants = useCallback(async () => {
     const seq = ++merchantsSeqRef.current;
     try {
@@ -80,12 +63,6 @@ export function App() {
       }
     }
   }, [client]);
-
-  useEffect(() => {
-    if (activeTab === 'leak-check') {
-      void refreshPolicies();
-    }
-  }, [activeTab, refreshPolicies]);
 
   useEffect(() => {
     if (activeTab === 'support') {
@@ -128,15 +105,6 @@ export function App() {
         >
           Support Query
         </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'leak-check'}
-          className={`tab-btn${activeTab === 'leak-check' ? ' active' : ''}`}
-          onClick={() => setActiveTab('leak-check')}
-        >
-          Leak-Check Demo
-        </button>
       </nav>
 
       {activeTab === 'compliance' && (
@@ -144,7 +112,6 @@ export function App() {
           client={client}
           actorContext={actorContext}
           onError={setProblem}
-          onPoliciesLoaded={setPolicies}
         />
       )}
 
@@ -153,16 +120,6 @@ export function App() {
           client={client}
           actorContext={actorContext}
           merchants={activeMerchants}
-          onError={setProblem}
-        />
-      )}
-
-      {activeTab === 'leak-check' && (
-        <LeakCheckDemo
-          client={client}
-          actorContext={actorContext}
-          policies={policies}
-          onPolicyUpdated={refreshPolicies}
           onError={setProblem}
         />
       )}
