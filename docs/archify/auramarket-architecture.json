@@ -1,0 +1,472 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "AuraMarket Policy RAG",
+    "output": "docs/archify/auramarket-architecture.html",
+    "quality_profile": "showcase",
+    "locale": "en",
+    "repository": {
+      "url": "https://github.com/sashomaga2/aura.git",
+      "provider": "github",
+      "link_mode": "local-only",
+      "revision": "c5f96ae998442d649be24eae65afb6f830978711"
+    }
+  },
+  "layout": {
+    "mode": "grid",
+    "cols": 4,
+    "cellW": 200,
+    "cellH": 64,
+    "gapX": 130,
+    "gapY": 90,
+    "origin": [
+      40,
+      40
+    ]
+  },
+  "components": [
+    {
+      "id": "ui",
+      "type": "frontend",
+      "label": "Web UI",
+      "sublabel": "React + Vite, role switcher",
+      "sources": [
+        {
+          "path": "web/src/api/client.ts",
+          "line": 127,
+          "end_line": 131,
+          "label": "role headers"
+        }
+      ],
+      "row": 0,
+      "col": 1,
+      "size": [
+        200,
+        64
+      ]
+    },
+    {
+      "id": "api",
+      "type": "backend",
+      "label": "AuraMarket.Api",
+      "sublabel": "ASP.NET Core, X-Aura-* auth",
+      "sources": [
+        {
+          "path": "src/AuraMarket.Api/Program.cs",
+          "line": 25,
+          "end_line": 58
+        },
+        {
+          "path": "src/AuraMarket.Api/Middleware/ActorContextMiddleware.cs",
+          "line": 19,
+          "end_line": 50
+        }
+      ],
+      "row": 1,
+      "col": 1,
+      "size": [
+        200,
+        64
+      ]
+    },
+    {
+      "id": "gov",
+      "type": "backend",
+      "label": "Governance",
+      "sublabel": "state machine, four-eyes",
+      "explanation": "PolicyGovernanceService validates each transition with VersionStateMachine, rejects approval by the author, and on approval writes the version, an audit row and a VersionApproved outbox message in one SaveChanges.",
+      "sources": [
+        {
+          "path": "src/AuraMarket.Governance/Services/PolicyGovernanceService.cs",
+          "line": 187,
+          "end_line": 255
+        }
+      ],
+      "row": 1,
+      "col": 0,
+      "size": [
+        200,
+        64
+      ]
+    },
+    {
+      "id": "query",
+      "type": "backend",
+      "label": "PolicyQueryService",
+      "sublabel": "Layers 0-3, fail-closed",
+      "sources": [
+        {
+          "path": "src/AuraMarket.Retrieval/Services/PolicyQueryService.cs",
+          "line": 55,
+          "end_line": 111
+        }
+      ],
+      "row": 1,
+      "col": 2,
+      "size": [
+        200,
+        64
+      ]
+    },
+    {
+      "id": "guard",
+      "type": "security",
+      "label": "Input guard",
+      "sublabel": "Layer 0: patterns or Prompt Shields",
+      "sources": [
+        {
+          "path": "src/AuraMarket.Infrastructure/DependencyInjection.cs",
+          "line": 183,
+          "end_line": 213
+        },
+        {
+          "path": "src/AuraMarket.Retrieval/Guards/DeterministicPatternInputGuard.cs",
+          "line": 12,
+          "end_line": 41
+        }
+      ],
+      "row": 0,
+      "col": 2,
+      "size": [
+        200,
+        64
+      ]
+    },
+    {
+      "id": "composer",
+      "type": "backend",
+      "label": "AnswerComposer",
+      "sublabel": "citations, groundedness",
+      "sources": [
+        {
+          "path": "src/AuraMarket.Retrieval/Services/AnswerComposer.cs",
+          "line": 24,
+          "end_line": 126
+        }
+      ],
+      "row": 1,
+      "col": 3,
+      "size": [
+        200,
+        64
+      ]
+    },
+    {
+      "id": "llm",
+      "type": "external",
+      "label": "Chat + judge",
+      "sublabel": "mock/fake or OpenAI-compatible",
+      "sources": [
+        {
+          "path": "src/AuraMarket.Infrastructure/DependencyInjection.cs",
+          "line": 215,
+          "end_line": 288
+        }
+      ],
+      "row": 0,
+      "col": 3,
+      "size": [
+        200,
+        64
+      ]
+    },
+    {
+      "id": "worker",
+      "type": "backend",
+      "label": "IndexingWorker",
+      "sublabel": "chunk, scan, embed, Tx 2",
+      "explanation": "Hosted service in the API process. Claims one outbox row at a time with a lease token, chunks the approved content, scans the chunks for indirect injection (flagged = IndexingFailed), embeds them, then runs Tx 2. A worker that lost its lease changes nothing.",
+      "sources": [
+        {
+          "path": "src/AuraMarket.Ingestion/Workers/IndexingWorker.cs",
+          "line": 129,
+          "end_line": 270
+        },
+        {
+          "path": "src/AuraMarket.Infrastructure/DependencyInjection.cs",
+          "line": 136,
+          "end_line": 141
+        }
+      ],
+      "row": 3,
+      "col": 1,
+      "size": [
+        200,
+        64
+      ]
+    },
+    {
+      "id": "scanner",
+      "type": "security",
+      "label": "Content scanner",
+      "sublabel": "patterns or Prompt Shields docs",
+      "sources": [
+        {
+          "path": "src/AuraMarket.Ingestion/Guards/DeterministicPatternPolicyScanner.cs",
+          "line": 11,
+          "end_line": 40
+        },
+        {
+          "path": "src/AuraMarket.Infrastructure/Providers/PromptShieldsPolicyScanner.cs",
+          "line": 61,
+          "end_line": 118
+        }
+      ],
+      "row": 3,
+      "col": 0,
+      "size": [
+        200,
+        64
+      ]
+    },
+    {
+      "id": "embed",
+      "type": "external",
+      "label": "Embedding provider",
+      "sublabel": "hash (default) or Ollama",
+      "sources": [
+        {
+          "path": "src/AuraMarket.Infrastructure/DependencyInjection.cs",
+          "line": 146,
+          "end_line": 181
+        },
+        {
+          "path": "src/AuraMarket.Infrastructure/Providers/EmbeddingProviderQueryEmbedderAdapter.cs",
+          "line": 10,
+          "end_line": 17
+        }
+      ],
+      "row": 2,
+      "col": 3,
+      "size": [
+        200,
+        64
+      ]
+    },
+    {
+      "id": "dbgov",
+      "type": "database",
+      "label": "Governance tables",
+      "sublabel": "policies, versions, audit",
+      "sources": [
+        {
+          "path": "src/AuraMarket.Infrastructure/Persistence/Migrations/20261212121703_InitialSchema.cs",
+          "line": 19,
+          "end_line": 87
+        },
+        {
+          "path": "src/AuraMarket.Infrastructure/Persistence/GovernanceRepository.cs",
+          "line": 62,
+          "end_line": 116
+        },
+        {
+          "path": "src/AuraMarket.Infrastructure/Persistence/Migrations/20261213173405_AddCodeReviewHardening.cs",
+          "line": 18,
+          "end_line": 30
+        }
+      ],
+      "row": 2,
+      "col": 0,
+      "size": [
+        200,
+        64
+      ]
+    },
+    {
+      "id": "outbox",
+      "type": "messagebus",
+      "label": "outbox_messages",
+      "sublabel": "lease_token ownership",
+      "sources": [
+        {
+          "path": "src/AuraMarket.Infrastructure/Persistence/Migrations/20261212121703_InitialSchema.cs",
+          "line": 88,
+          "end_line": 113
+        },
+        {
+          "path": "src/AuraMarket.Infrastructure/Persistence/IngestionRepository.cs",
+          "line": 30,
+          "end_line": 96
+        },
+        {
+          "path": "src/AuraMarket.Infrastructure/Persistence/Migrations/20261213173405_AddCodeReviewHardening.cs",
+          "line": 32,
+          "end_line": 36
+        }
+      ],
+      "row": 2,
+      "col": 1,
+      "size": [
+        200,
+        64
+      ]
+    },
+    {
+      "id": "chunks",
+      "type": "database",
+      "label": "policy_chunks",
+      "sublabel": "pgvector + tsvector, Active view",
+      "sources": [
+        {
+          "path": "src/AuraMarket.Infrastructure/Persistence/Migrations/20261212121703_InitialSchema.cs",
+          "line": 114,
+          "end_line": 135
+        },
+        {
+          "path": "src/AuraMarket.Infrastructure/Persistence/Migrations/20261212121703_InitialSchema.cs",
+          "line": 183,
+          "end_line": 197
+        },
+        {
+          "path": "src/AuraMarket.Infrastructure/Persistence/RetrievalRepository.cs",
+          "line": 118,
+          "end_line": 201
+        }
+      ],
+      "row": 2,
+      "col": 2,
+      "size": [
+        200,
+        64
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "PostgreSQL 16 + pgvector",
+      "wraps": [
+        "dbgov",
+        "outbox",
+        "chunks"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "id": "ui-api",
+      "from": "ui",
+      "to": "api",
+      "label": "HTTPS + role headers",
+      "variant": "emphasis"
+    },
+    {
+      "id": "api-gov",
+      "from": "api",
+      "to": "gov",
+      "label": "submit / approve"
+    },
+    {
+      "id": "gov-db",
+      "from": "gov",
+      "to": "dbgov",
+      "label": "version + audit"
+    },
+    {
+      "id": "gov-outbox",
+      "from": "gov",
+      "to": "outbox",
+      "label": "VersionApproved",
+      "variant": "dashed"
+    },
+    {
+      "id": "outbox-worker",
+      "from": "outbox",
+      "to": "worker",
+      "label": "claim lease",
+      "variant": "dashed"
+    },
+    {
+      "id": "worker-scan",
+      "from": "worker",
+      "to": "scanner",
+      "label": "scan",
+      "variant": "security"
+    },
+    {
+      "id": "worker-embed",
+      "from": "worker",
+      "to": "embed",
+      "label": "embed chunks"
+    },
+    {
+      "id": "worker-chunks",
+      "from": "worker",
+      "to": "chunks",
+      "label": "Tx 2 insert"
+    },
+    {
+      "id": "worker-activate",
+      "from": "worker",
+      "to": "dbgov",
+      "label": "Tx 2 activate"
+    },
+    {
+      "id": "api-query",
+      "from": "api",
+      "to": "query",
+      "label": "POST /api/query",
+      "variant": "emphasis"
+    },
+    {
+      "id": "query-guard",
+      "from": "query",
+      "to": "guard",
+      "label": "Layer 0",
+      "variant": "security"
+    },
+    {
+      "id": "query-embed",
+      "from": "query",
+      "to": "embed",
+      "label": "embed question"
+    },
+    {
+      "id": "query-chunks",
+      "from": "query",
+      "to": "chunks",
+      "label": "Active-only search"
+    },
+    {
+      "id": "query-composer",
+      "from": "query",
+      "to": "composer",
+      "label": "guarded chunks"
+    },
+    {
+      "id": "composer-llm",
+      "from": "composer",
+      "to": "llm",
+      "label": "draft + judge"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "emerald",
+      "title": "Activation (Tx 2)",
+      "items": [
+        "Locks v2 FOR UPDATE and checks the outbox lease_token",
+        "Supersedes old Active (id <> v2), then activates v2",
+        "Chunks, states, audit and outbox in one transaction"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Fail-closed retrieval",
+      "items": [
+        "Layer 0 flag: audit row, no search, no LLM",
+        "Layer 2 re-checks the Active view before generation",
+        "Unverified citations or numbers, or a provider outage: 'No approved policy found'"
+      ]
+    },
+    {
+      "dot": "cyan",
+      "title": "Provider switches",
+      "items": [
+        "Providers:Embedding, :Chat, :Groundedness, :InputGuard",
+        "Defaults run offline: hash, mock, fake, patterns"
+      ]
+    }
+  ]
+}
