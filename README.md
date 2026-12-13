@@ -20,21 +20,22 @@ Policy RAG where retrieval only uses the single currently approved, active versi
 
 ## Architecture
 
-Modular monolith with separate projects:
+Modular monolith (.NET 9) paired with a React + Vite frontend (`web/`):
 
-- **Api**: ASP.NET Core host, endpoints, validation, ProblemDetails.
-- **Governance**: policies, versions, state machine, approvals, audit log.
-- **Ingestion**: chunking, outbox worker, indirect-injection scan, and embedding/scanner ports + deterministic fakes.
-- **Retrieval**: query service, Layer 0 input guard, active-version guard, citation/number rules, answer composer, citations.
-- **Infrastructure**: EF Core, Postgres + pgvector, outbox, DB repositories, and external AI provider clients (`Ollama`, `OpenAI-compatible`, Azure `PromptShields`).
-- **Contracts**: DTOs shared by API and UI.
+- **Api** (`src/AuraMarket.Api`): ASP.NET Core host, `/health`, governance & query endpoints, `X-Aura-Role` / `X-Aura-Actor` middleware, validation, and RFC 7807 `ProblemDetails` exception mapping.
+- **Governance** (`src/AuraMarket.Governance`): policies, versions, unified 9-state `VersionStateMachine`, four-eyes approvals, line diffs, append-only audit log, and `IVersionActivationPort`.
+- **Ingestion** (`src/AuraMarket.Ingestion`): Markdown chunker, transactional outbox `IndexingWorker`, indirect prompt-injection scanner (`IPolicyContentScanner`), and embedding/scanner ports + deterministic fakes.
+- **Retrieval** (`src/AuraMarket.Retrieval`): query validation, Layer 0 `IInputGuard`, `ActiveVersionGuard`, deterministic `CitationVerifier`, `NumberDurationVerifier`, `AnswerComposer`, and chat/judge ports + deterministic fakes.
+- **Infrastructure** (`src/AuraMarket.Infrastructure`): EF Core + PostgreSQL 16 + `pgvector` persistence, migrations, `SeedData`, outbox lease/activation SQL, and external AI provider HTTP clients (`Ollama`, `OpenAI-compatible`, Azure `PromptShields`).
+- **Contracts** (`src/AuraMarket.Contracts`): DTOs, enums, and `ProblemDetailsConstants` shared across backend modules and API/UI contracts.
+- **web/** (`web/`): `React + Vite + TypeScript` application with Role Switcher (`X-Aura-Role` / `X-Aura-Actor`), Compliance Console (timeline, diff, approve/reject/withdraw/revoke, audit trail, live `ApprovedIndexing -> Active` polling, red `Indexing failed` badge with attempt count and `lastIndexingError`), Support Query (merchant filter + citation cards), and Leak-Check Demo.
 
-Retrieval never references Governance internals. It reads only `policy_chunks` joined to the active-versions view (never `policy_versions`), and an architecture test enforces this.
+Retrieval never references Governance internals (`AuraMarket.Retrieval` references only `AuraMarket.Contracts`). It reads only `policy_chunks` joined to the read-only `active_policy_versions` view (never `policy_versions`), enforced by `NetArchTest` in `ArchitectureTests`.
 
 ```mermaid
 flowchart TD
     subgraph CLIENT["Client"]
-        UI["Web UI\nReact + Vite + TS"]
+        UI["Web UI (web/)\nReact + Vite + TS"]
     end
 
     subgraph MONOLITH["API & Modular Monolith (.NET 9)"]
@@ -91,27 +92,153 @@ flowchart TD
     linkStyle 6 stroke:#ef4444,stroke-width:3px,stroke-dasharray:6 4,color:#ef4444
 ```
 
-See [docs/diagrams.md](docs/diagrams.md) for all flow diagrams (state machine, outbox ingestion, and prompt-to-response defense in depth).
+See [docs/diagrams.md](docs/diagrams.md) for all flow diagrams (state machine, outbox ingestion, and prompt-to-response defense in depth) and [docs/AuraMarket-Policy-RAG.md](docs/AuraMarket-Policy-RAG.md) for the full specification.
 
-## Isolation guard (defense in depth)
+## Running Locally
 
-0. **Input & content guards (prompt injection):** `IInputGuard` screens incoming questions before search or LLM execution (`DeterministicPatternInputGuard` offline; Azure AI Content Safety Prompt Shields in `Infrastructure` via config) — flagged queries log a security audit event and fail closed. `IPolicyContentScanner` also scans policy chunks at indexing time; flagged versions move to `IndexingFailed` (`last_error` surfaced in the UI) and never become `Active`.
-1. **SQL filter:** the retrieval query only joins chunks of the `Active` version.
-2. **ActiveVersionGuard:** re-checks every candidate chunk against the active-versions view before it reaches the LLM, and drops anything not `Active`.
-3. **Citation check (deterministic, no LLM):** every citation in the answer must map to a retrieved, guarded chunk with a verbatim excerpt match; unknown citations and uncited sentences are stripped, and orphan citations are pruned.
-4. **Groundedness check:** `IGroundednessJudge` enforces exact number/duration matching by default offline (pass-through fake judge) and runs the LLM entailment judge (`Infrastructure`) when `Providers:Groundedness = "Llm"` is configured; unsupported sentences are dropped and orphan citations pruned. If none remain → "No approved policy found".
+On startup, `AuraMarket.Api` applies EF Core migrations automatically and runs idempotent `SeedData.SeedAsync` (3 merchants: `m_techzone`, `m_homestyle`, `m_urbanwear` × 3 policy types: `Return`, `Warranty`, `Fulfillment`, including `Active`, `Superseded`, and `Draft` versions for testing leak isolation immediately).
+
+### Docker Compose (recommended full stack)
+
+Requires Docker Desktop / Docker Engine:
+
+```bash
+docker compose up --build
+```
+
+Services exposed by [`docker-compose.yml`](docker-compose.yml):
+- **Web UI (`web`):** http://localhost:5173 (Nginx proxies `/api/` and `/health` to the API container)
+- **API (`api`):** http://localhost:5000
+- **PostgreSQL 16 + pgvector (`postgres`):** `localhost:5432` (`database=auramarket`, `user=auramarket`, `password=auramarket`)
+
+Verify API and database health:
+
+```bash
+curl http://localhost:5000/health
+# {"status":"ok","database":"connected"}
+```
+
+### Local CLI (development)
+
+Requires **.NET 9 SDK**, **Node.js 22+**, and **Docker** (for PostgreSQL + `pgvector`):
+
+1. Start PostgreSQL 16 + `pgvector`:
+   ```bash
+   docker compose up -d postgres
+   ```
+2. Run the .NET API (listens on `http://localhost:5000`):
+   ```bash
+   dotnet run --project src/AuraMarket.Api
+   ```
+3. Install frontend dependencies and start the Vite dev server (proxies `/api` and `/health` to `http://localhost:5000`):
+   ```bash
+   npm --prefix web install
+   npm --prefix web run dev
+   ```
+4. Open http://localhost:5173 in your browser.
+
+## Running Tests
+
+### Full .NET suite (Docker required for Testcontainers PostgreSQL)
+
+Runs all unit tests, `NetArchTest` architecture boundary tests, and real PostgreSQL 16 + `pgvector` Testcontainers integration tests (`T1`–`T7`, `T10`–`T14`, hybrid search, outbox concurrency, and smoke tests):
+
+```bash
+dotnet test AuraMarket.sln --configuration Release
+```
+
+### Unit-only .NET suites (no Docker required)
+
+```bash
+dotnet test tests/AuraMarket.Governance.Tests --configuration Release
+dotnet test tests/AuraMarket.Retrieval.Tests --configuration Release
+```
+
+- `AuraMarket.Governance.Tests` includes `ArchitectureTests` (`NetArchTest` enforcing `Retrieval` / `Governance` isolation), `VersionStateMachineTests`, and `PolicyGovernanceServiceTests`.
+- `AuraMarket.Retrieval.Tests` covers `InputGuardTests`, `ActiveVersionGuardTests`, `CitationVerifierTests`, `GroundednessAndComposerTests`, and `PolicyQueryServiceTests`.
+
+### Frontend Vitest & production build
+
+```bash
+npm --prefix web test -- --run
+npm --prefix web run build
+```
+
+## Provider Modes & Configuration
+
+Default configuration in [`src/AuraMarket.Api/appsettings.json`](src/AuraMarket.Api/appsettings.json) runs **100% deterministically offline** with no external API keys or local model servers. In offline default mode:
+- Embeddings use `DeterministicHashEmbeddingProvider` (`384`-dim SHA-256 token hashing matching `SeedData`).
+- Chat generation uses `ExtractiveMockChatProvider` (verbatim sentence extraction with `[n]` markers).
+- Groundedness checking (`Providers:Groundedness = "Fake"`) runs `NumberDurationVerifier` (exact word/digit-boundary verification of numbers, currency amounts, percentages, and durations) plus `DeterministicPassThroughFakeJudge` (pass-through entailment fake unless `Providers:Groundedness = "Llm"` is enabled).
+- Prompt-injection screening (`Providers:InputGuard = "Deterministic"`) runs `DeterministicPatternInputGuard` (queries) and `DeterministicPatternPolicyScanner` (chunk ingestion) using deterministic regex rules unless `Providers:InputGuard = "PromptShields"` is enabled.
+
+| Config Key | Default | Supported Values / Notes |
+|---|---|---|
+| `Providers:Embedding` | `"Deterministic"` | `"Deterministic"` or `"Ollama"` (`OllamaEmbeddingProvider`) |
+| `Providers:Chat` | `"ExtractiveMock"` | `"ExtractiveMock"` or `"OpenAiCompatible"` (`OpenAiCompatibleChatProvider`) |
+| `Providers:Groundedness` | `"Fake"` | `"Fake"` (`NumberDurationVerifier` + deterministic pass-through judge) or `"Llm"` (`NumberDurationVerifier` + `LlmGroundednessJudge` YES/NO entailment) |
+| `Providers:InputGuard` | `"Deterministic"` | `"Deterministic"` (pattern-based `IInputGuard` + `IPolicyContentScanner`) or `"PromptShields"` (Azure AI Content Safety `PromptShieldsInputGuard` + `PromptShieldsPolicyScanner`) |
+| `Embedding:Dimensions` | `384` | Positive integer matching `policy_chunks.embedding` `vector(384)` and Ollama `all-minilm` |
+| `Retrieval:MinCosineSimilarity` | `0.2` | Range `[0.0, 1.0]`; floor in the `vec` CTE preventing unrelated active chunks from matching |
+| `Retrieval:TopK` | `5` | Maximum chunks fused and returned to `ActiveVersionGuard` / `AnswerComposer` |
+| `Worker:Enabled` | `true` | Enables `IndexingWorker` background polling (`Worker:BatchSize` = `10`, `Worker:MaxAttempts` = `5`, `Worker:LeaseSeconds` = `120`, `Worker:PollIntervalMs` = `1000`, `Worker:MaxRetryBackoffSeconds` = `60`, `Worker:RetryBackoffScale` = `1.0`) |
+| `Ollama:Endpoint` | `"http://localhost:11434"` | Base URL for Ollama embedding (and fallback endpoint for `OpenAiCompatibleChat` / `LlmGroundednessJudge`) |
+| `Ollama:EmbeddingModel` | `"all-minilm"` | Ollama embedding model (`384`-dim) |
+| `Ollama:ChatModel` | — | Optional fallback model name if `OpenAiCompatibleChat:Model` / `LlmGroundednessJudge:Model` are omitted |
+| `OpenAiCompatibleChat:Endpoint` | `"http://localhost:11434"` | Chat completions base URI (falls back to `Ollama:Endpoint`) |
+| `OpenAiCompatibleChat:ApiKey` | — | Optional Bearer token for OpenAI-compatible endpoints |
+| `OpenAiCompatibleChat:Model` | `"llama3.2"` | Chat model identifier (falls back to `Ollama:ChatModel`) |
+| `OpenAiCompatibleChat:Temperature` | `0.0` | Sampling temperature passed to `/v1/chat/completions` |
+| `LlmGroundednessJudge:Endpoint` | `"http://localhost:11434"` | Judge completions base URI (falls back to `OpenAiCompatibleChat:Endpoint` / `Ollama:Endpoint`) |
+| `LlmGroundednessJudge:ApiKey` | — | Optional Bearer token (falls back to `OpenAiCompatibleChat:ApiKey`) |
+| `LlmGroundednessJudge:Model` | `"llama3.2"` | Judge model identifier (falls back to `OpenAiCompatibleChat:Model` / `Ollama:ChatModel`) |
+| `PromptShields:Endpoint` | — | Azure AI Content Safety base URI (required when `Providers:InputGuard = "PromptShields"`) |
+| `PromptShields:ApiKey` | — | Azure `Ocp-Apim-Subscription-Key` header value (required when `Providers:InputGuard = "PromptShields"`) |
+| `PromptShields:ApiVersion` | `"2024-09-01"` | Azure Content Safety API version query parameter |
+
+## Isolation Guard (Defense in Depth)
+
+0. **Input & content guards (prompt injection):** `IInputGuard` screens incoming questions before search or LLM execution (`DeterministicPatternInputGuard` offline; Azure AI Content Safety Prompt Shields in `Infrastructure` via `Providers:InputGuard = "PromptShields"`) — flagged queries log a `QueryBlockedInputGuard` audit event and fail closed. `IPolicyContentScanner` also scans policy chunks at indexing time; flagged versions move to `IndexingFailed` (`last_error` surfaced in the UI) and never become `Active`.
+1. **SQL filter:** the retrieval query only joins `policy_chunks` against `active_policy_versions` (`WHERE v.state = 'Active'`) with a `MinCosineSimilarity` floor (`0.2`).
+2. **ActiveVersionGuard:** re-checks every candidate chunk against `active_policy_versions` before it reaches the LLM, dropping anything no longer `Active`.
+3. **Citation check (deterministic, no LLM):** every citation in the answer must map to a retrieved, guarded chunk with a whitespace-normalized verbatim excerpt match; unknown citations and uncited sentences are stripped, and orphan citations are pruned.
+4. **Groundedness check:** `IGroundednessJudge` enforces exact word-boundary number/currency/duration matching (`NumberDurationVerifier`) by default offline (`DeterministicPassThroughFakeJudge`) and adds LLM YES/NO entailment (`LlmGroundednessJudge`) when `Providers:Groundedness = "Llm"` is configured; unsupported sentences are dropped and orphan citations pruned. If none remain → `"No approved policy found"` with `citations: []`.
+
+## Architecture Decision Records (ADRs)
+
+| ADR | Title | Decision Summary |
+|---|---|---|
+| [ADR-001](docs/adr/ADR-001.md) | Modular Monolith vs Microservices & Strict Project Boundaries | Single .NET 9 modular monolith with `NetArchTest`-enforced isolation (`Retrieval -> Contracts` only), `IVersionActivationPort` shared-DB exception for `Ingestion`, external AI clients in `Infrastructure`, and `web/` UI. |
+| [ADR-002](docs/adr/ADR-002.md) | Single PostgreSQL 16 + pgvector Store vs Separate Vector Database | Store governance state, outbox, and `vector(384)` chunks in one ACID PostgreSQL 16 database so retrieval joins directly to `active_policy_versions` with zero dual-store sync window. |
+| [ADR-003](docs/adr/ADR-003.md) | Transactional Outbox & Activate-Only-After-Indexing + Lease/Dead-Letter Lifecycle | Atomically enqueue `VersionApproved` on approval, process chunking/scanning/embedding outside DB locks via `FOR UPDATE SKIP LOCKED` + `locked_until` leases, activate in one Tx 2 (`Superseded` before `Active`), and dead-letter to `IndexingFailed` after `MaxAttempts = 5` or scanner flags. |
+| [ADR-004](docs/adr/ADR-004.md) | Zero-Downtime Blue-Green Re-Indexing (Future Work) | Exclude bulk `ReindexService` from MVP; document target zero-downtime `embedding_generation` + `active_embedding_generation` dual-indexing and atomic pointer-flip cutover/rollback. |
+| [ADR-005](docs/adr/ADR-005.md) | Multi-Layer Defense-in-Depth Query & Ingestion Guard Pipeline | Fail-closed pipeline combining Layer 0 prompt-injection guards (`IInputGuard` / `IPolicyContentScanner`), Layer 1 `active_policy_versions` SQL join, Layer 2 `ActiveVersionGuard`, Layer 3a/3b deterministic `CitationVerifier`, and Layer 3c `IGroundednessJudge` + `NumberDurationVerifier`. |
+| [ADR-006](docs/adr/ADR-006.md) | Deterministic Offline Test Providers vs Configurable Production AI Clients | Keep pure domain abstractions and deterministic offline fakes in `Ingestion`/`Retrieval` while isolating `Ollama`, `OpenAiCompatible`, `LlmGroundednessJudge`, and Azure `PromptShields` clients in `Infrastructure/Providers/`. |
+| [ADR-007](docs/adr/ADR-007.md) | Hybrid Search via PostgreSQL FTS (`tsvector` + `ts_rank`) + RRF vs ParadeDB BM25 / Reranker | Combine pgvector cosine similarity and PostgreSQL `to_tsvector` + `websearch_to_tsquery` + `ts_rank` via `FULL OUTER JOIN` Reciprocal Rank Fusion (`1 / (60 + rk)`), deferring ParadeDB BM25 and neural rerankers. |
 
 ## Trade-offs
 
-- **Modular monolith over microservices.** Clear module boundaries and one deployment, with no network calls or distributed transactions between governance and retrieval. Modules can be split out later if needed.
-- **Postgres + pgvector over SQLite + in-memory index.** Chunks and approval state live in one database, so a single query joins vectors to the currently active version inside one transaction. It can never return a draft or superseded version. A separate vector store would have to be kept in sync, and while the two were out of sync a stale or draft version could slip through. The cost: you need Docker to run it, and Postgres full-text search isn't as accurate as BM25.
-- **Activate only after indexing (outbox).** New approvals aren't live immediately. If the worker is down, data is stale but never wrong.
-- **One in-progress version per policy, enforced in the DB - unique index.** This closes the concurrent-approval hole, where two officers approving different versions could both succeed. It also enforces the one-draft rule.
-- **Fail closed.** The system may sometimes say "No approved policy found" during transitions, in exchange for never giving a wrong answer.
-- **Precise guarantee.** A version is "Active as of retrieval". A revoke landing after retrieval shows up on the next query. Locking across generation isn't worth the cost.
-- **External AI clients isolated in Infrastructure.** Domain modules (`Governance`, `Ingestion`, `Retrieval`) keep only interfaces, rules, and deterministic test fakes; `Infrastructure` owns all external HTTP clients (`OllamaEmbeddingProvider`, `OpenAiCompatibleChatProvider`, `LlmGroundednessJudge`, Azure `PromptShields`).
-- **Mock embedder/LLM/guards by default.** Tests are deterministic and offline, though semantic recall and pattern-based prompt guards are weaker than real models. Real providers (including Azure Prompt Shields) switch on in config.
-- **No bulk re-indexing or cross-encoder reranker.** Active-only bulk rebuilds (`ReindexService`) were cut to stay strictly aligned with the brief; blue-green re-indexing for future embedding migrations is documented in `ADR-004`. `IndexingFailed` surfaces attempt counts and `last_error` in the UI with manual new-draft recovery (alerting and admin retry are noted as future work).
-- **Keyword search inside Postgres, not true BM25.** Hybrid search uses Postgres built-in full-text search (`tsvector` + `ts_rank`), merged with vector results via reciprocal rank fusion. It catches exact terms like "30 days" or RMA codes that vectors miss. `ts_rank` isn't exactly BM25, but it's close enough. True BM25 (ParadeDB `pg_search` extension) was skipped as unnecessary for this scope. Hybrid search is added only after the isolation tests pass.
-- **Deterministic citation check.** Every citation must map to a retrieved, guarded chunk with a verbatim excerpt match; uncited sentences are dropped.
-- **Groundedness check (configurable LLM judge).** Each cited sentence must be backed by its cited chunk and numbers/durations must match exactly (behind `IGroundednessJudge`). Offline default enforces exact number/duration matching with a deterministic fake judge; real LLM entailment runs when `Providers:Groundedness = "Llm"` is enabled in config.
+- **Modular monolith over microservices.** Clear module boundaries and one deployment, with no network calls or distributed transactions between governance and retrieval. Modules can be split out later if needed ([ADR-001](docs/adr/ADR-001.md)).
+- **Postgres + pgvector over SQLite + in-memory index.** Chunks and approval state live in one database, so a single query joins vectors to the currently active version inside one transaction ([ADR-002](docs/adr/ADR-002.md)). The cost: Docker/PostgreSQL is required locally and in CI, and Postgres FTS lacks BM25 length normalization.
+- **Activate only after indexing (outbox).** New approvals aren't live immediately; if the worker is down, answers remain stale (`v1`) rather than empty or wrong ([ADR-003](docs/adr/ADR-003.md)).
+- **One in-progress version per policy, enforced in the DB.** `ux_policy_versions_one_in_progress` closes the concurrent-approval hole where two officers approving different versions could race, while enforcing the one-draft rule.
+- **No bulk re-indexing or cross-encoder reranker in MVP.** Active-only bulk rebuilds (`ReindexService`) were excluded to keep MVP scope focused; blue-green re-indexing is documented in [ADR-004](docs/adr/ADR-004.md).
+
+## Known Limitations & Failure Modes
+
+- **Background worker down or delayed indexing:** New approvals remain in `ApprovedIndexing`. Queries continue serving the previous `Active` version (never serving unindexed or half-indexed revisions), while the Compliance Console displays `"ApprovedIndexing"` (`"Indexing..."`) live until `IndexingWorker` completes.
+- **Poisoned or permanently failing ingestion jobs (`IndexingFailed`):** After `MaxAttempts = 5` retries with exponential backoff—or immediately when `IPolicyContentScanner` detects indirect prompt injection or empty chunk output—the version transitions to terminal `IndexingFailed`, releasing the `ux_policy_versions_one_in_progress` slot while preserving any prior `Active` version. Recovery today requires the merchant to create a new `Draft`; automated failure alerting metrics and an admin `"Retry indexing"` endpoint (`IndexingFailed -> ApprovedIndexing`) are future work.
+- **Fail-closed strictness on paraphrases:** `CitationVerifier` requires verbatim (whitespace-normalized) excerpt matches and `NumberDurationVerifier` requires exact number/currency/duration tokens. Valid LLM paraphrases (for example, rewording `"14 days"` as `"two weeks"`) may be dropped, trading recall for zero ungrounded assertions (`"No approved policy found"`).
+- **Offline hashing embedder recall:** `DeterministicHashEmbeddingProvider` hashes exact `[a-z0-9\-]+` tokens into 384 dimensions and has weak synonym/semantic recall compared to dense neural embeddings (`Ollama` `all-minilm` or `OpenAI`). Additionally, `websearch_to_tsquery` defaults space-separated words to `AND`, so verbose conversational queries rely primarily on vector similarity unless keywords match.
+- **Database `now()` vs server/client clock skew:** Persistent governance and outbox timestamps (`approved_at`, `activated_at`, `created_at`) are generated by PostgreSQL `now()`, whereas `PolicyQueryService` stamps `retrievalSnapshotAt` from the API host clock (`IRetrievalClock` / `SystemClock`), not the browser client. Browser clock skew never affects governance or retrieval timestamps, though minor clock drift between the API container and PostgreSQL host is possible if running on separate hosts.
+- **Simulated `X-Aura-Role` / `X-Aura-Actor` auth trust boundary:** Role enforcement and the four-eyes check (`approver != author` -> `403 Forbidden`) operate on `X-Aura-Role` and `X-Aura-Actor` request headers so evaluators can switch roles in the UI. Without external JWT/mTLS authentication in front of the API, callers can spoof those headers; server-side four-eyes guarantees hold only insofar as caller identity is authenticated upstream.
+- **Concurrent `Activate` vs `Revoke` race behavior:** AuraMarket guarantees `"Active as of retrieval"` rather than locking rows across LLM generation. If an active version is superseded or revoked between Layer 1 search and Layer 2 (`ActiveVersionGuard`), the query safely drops those chunks and fails closed (`"No approved policy found"`), and subsequent queries reflect the new active or revoked state.
+
+## AI Usage
+
+AI assistants were used transparently across design, planning, implementation, verification, and review, with human oversight and verification gates at each milestone:
+
+- **Design & Architecture Refinement (Claude Mobile / Opus + Human):** Interactive voice discussions produced the initial specification (`docs/AuraMarket-Policy-RAG.md`) and two rounds of design/diagram review (Steps 2, 4, 6, 8, 10, 11, 13), surfacing the 7 core concurrency, isolation, security, and scope refinements (partial unique index concurrency, `ApprovedIndexing`/`IndexingFailed` lifecycle, Layer 0 prompt-injection guards, `ActiveVersionGuard`, `NumberDurationVerifier`, `IVersionActivationPort` boundary documentation, and `ADR-004` blue-green re-indexing scope).
+- **Planning & Flow Diagrams (Gemini 4 Neon + Superpowers Skills):** Translated the approved spec into a concrete task-by-task implementation plan (`docs/superpowers/plans/2026-12-11-auramarket-policy-rag.md`) and Mermaid flow diagrams (`docs/diagrams.md`) using `writing-plans` and `receiving-code-review`.
+- **Implementation, TDD & Code Review (Subagent-Driven Development):** Individual vertical slices (`AURA-2` through `AURA-8`) were implemented incrementally with TDD (xUnit unit tests, `NetArchTest` architecture tests, Testcontainers PostgreSQL + pgvector integration tests, and React Testing Library / Vitest component tests) and reviewed by automated code-review subagents that caught real concurrency/UI race bugs (for example, `IndexingRepository` lock ordering to prevent `40P01` deadlocks and `ComplianceConsole` async filter race guards).
+- **Human Verification Checkpoints:** Human review gates approved the specification, implementation plan, and architecture diagrams at each design milestone (Steps 1–13), alongside automated CI and local test verification (`dotnet test`, Vitest, and `docker compose`).
