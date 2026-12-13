@@ -17,6 +17,9 @@ Policy RAG where retrieval only uses the single currently approved, active versi
 11. **Deep diagram review (voice):** Human reviews the diagrams in a voice discussion with Claude Mobile (Opus), identifying 7 architecture, concurrency, safety, and scope refinements.
 12. **Second-round fixes:** Gemini 4 Neon evaluates and applies all 7 fixes across diagrams, plan, spec, and README using the Superpowers `receiving-code-review` skill.
 13. **Final design approval:** Claude Opus + human review and approve the updated diagrams, plan, spec, and README.
+14. **Implementation:** Gemini 4 Neon implements Tasks 1–9 (`.NET 9` modular monolith, PostgreSQL + `pgvector` schema, hybrid search, React/Vite UI, ADRs, and automated tests) using the Superpowers `subagent-driven-development` and `test-driven-development` skills.
+15. **Code review:** Claude Opus + human review the committed codebase (`feat/auramarket-mvp`), identifying 4 must-fix, 3 should-fix, and 7 minor improvements.
+16. **Code review fixes:** Gemini 4 Neon evaluates and applies all review fixes using the Superpowers `receiving-code-review` and `test-driven-development` skills, then re-verifies the full `.NET`, frontend, and Docker Compose test suites.
 
 ## Architecture
 
