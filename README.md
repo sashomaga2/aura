@@ -21,6 +21,8 @@ Policy RAG where retrieval only uses the single currently approved, active versi
 15. **Code review:** Claude Opus + human review the committed codebase (`feat/auramarket-mvp`), identifying 4 must-fix, 3 should-fix, and 7 minor improvements.
 16. **Code review fixes:** Gemini 4 Neon evaluates and applies all review fixes using the Superpowers `receiving-code-review` and `test-driven-development` skills, then re-verifies the full `.NET`, frontend, and Docker Compose test suites.
 
+All consolidated review comments and resolutions across the spec, plan, diagrams, and code are archived in [docs/code-review-comments.md](docs/code-review-comments.md).
+
 ## Architecture
 
 Modular monolith (.NET 9) paired with a React + Vite frontend (`web/`):
