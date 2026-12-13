@@ -70,6 +70,7 @@ export function ComplianceConsole({
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [isMutating, setIsMutating] = useState<boolean>(false);
 
+  const isMountedRef = useRef(true);
   const merchantFilterRef = useRef(merchantFilter);
   merchantFilterRef.current = merchantFilter;
   const selectedPolicyIdRef = useRef(selectedPolicyId);
@@ -79,8 +80,17 @@ export function ComplianceConsole({
   const onPoliciesLoadedRef = useRef(onPoliciesLoaded);
   onPoliciesLoadedRef.current = onPoliciesLoaded;
   const isPollingRef = useRef(false);
+  const listRequestSeqRef = useRef(0);
+  const detailRequestSeqRef = useRef(0);
 
-  const applyPoliciesList = useCallback((list: PolicyDto[]) => {
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const applyPoliciesList = useCallback((list: PolicyDto[], isUnfiltered: boolean) => {
     setPolicies(list);
     setKnownMerchants((prev) => {
       const merged = new Set(prev);
@@ -89,7 +99,9 @@ export function ComplianceConsole({
       }
       return Array.from(merged).sort();
     });
-    onPoliciesLoadedRef.current?.(list);
+    if (isUnfiltered) {
+      onPoliciesLoadedRef.current?.(list);
+    }
   }, []);
 
   const applyPolicyDetail = useCallback((detail: PolicyDto) => {
@@ -105,10 +117,29 @@ export function ComplianceConsole({
 
   const loadPoliciesAndSelection = useCallback(
     async (filterMerchant: string, preferredPolicyId?: string | null) => {
+      const listSeq = ++listRequestSeqRef.current;
+      const detailBaselineSeq = ++detailRequestSeqRef.current;
+      const capturedFilter = filterMerchant;
       setIsLoading(true);
       try {
-        const list = await client.listPolicies(filterMerchant || undefined);
-        applyPoliciesList(list);
+        const list = await client.listPolicies(capturedFilter || undefined);
+        if (
+          !isMountedRef.current ||
+          listSeq !== listRequestSeqRef.current ||
+          capturedFilter !== merchantFilterRef.current
+        ) {
+          return;
+        }
+        applyPoliciesList(list, capturedFilter === '');
+
+        const userSwitchedPolicyDuringList = detailRequestSeqRef.current !== detailBaselineSeq;
+        if (
+          userSwitchedPolicyDuringList &&
+          selectedPolicyIdRef.current &&
+          list.some((p) => p.id === selectedPolicyIdRef.current)
+        ) {
+          return;
+        }
 
         const candidateId =
           preferredPolicyId && list.some((p) => p.id === preferredPolicyId)
@@ -117,20 +148,40 @@ export function ComplianceConsole({
               ? selectedPolicyIdRef.current
               : list[0]?.id ?? null;
 
+        selectedPolicyIdRef.current = candidateId;
         setSelectedPolicyId(candidateId);
 
         if (candidateId) {
+          const detailSeq = ++detailRequestSeqRef.current;
           const detail = await client.getPolicy(candidateId);
+          if (
+            !isMountedRef.current ||
+            listSeq !== listRequestSeqRef.current ||
+            detailSeq !== detailRequestSeqRef.current ||
+            candidateId !== selectedPolicyIdRef.current ||
+            capturedFilter !== merchantFilterRef.current
+          ) {
+            return;
+          }
           applyPolicyDetail(detail);
         } else {
+          detailRequestSeqRef.current++;
           setSelectedPolicy(null);
           setSelectedVersionId(null);
           setDiff(null);
         }
       } catch (err) {
-        onErrorRef.current(toProblemDetails(err));
+        if (
+          isMountedRef.current &&
+          listSeq === listRequestSeqRef.current &&
+          capturedFilter === merchantFilterRef.current
+        ) {
+          onErrorRef.current(toProblemDetails(err));
+        }
       } finally {
-        setIsLoading(false);
+        if (isMountedRef.current && listSeq === listRequestSeqRef.current) {
+          setIsLoading(false);
+        }
       }
     },
     [client, applyPoliciesList, applyPolicyDetail]
@@ -165,12 +216,12 @@ export function ComplianceConsole({
     void client
       .getVersionDiff(selectedPolicy.id, selectedVersion.id)
       .then((result) => {
-        if (!cancelled) {
+        if (!cancelled && isMountedRef.current) {
           setDiff(result);
         }
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!cancelled && isMountedRef.current) {
           setDiff(null);
           onErrorRef.current(toProblemDetails(err));
         }
@@ -195,28 +246,53 @@ export function ComplianceConsole({
 
     let cancelled = false;
     const intervalId = window.setInterval(() => {
-      if (cancelled || isPollingRef.current) {
+      if (cancelled || !isMountedRef.current || isPollingRef.current) {
         return;
       }
       isPollingRef.current = true;
+      const capturedFilter = merchantFilterRef.current;
+      const capturedListSeq = listRequestSeqRef.current;
 
       void (async () => {
         try {
-          const list = await client.listPolicies(merchantFilterRef.current || undefined);
-          if (cancelled) {
+          const list = await client.listPolicies(capturedFilter || undefined);
+          if (
+            cancelled ||
+            !isMountedRef.current ||
+            capturedFilter !== merchantFilterRef.current ||
+            capturedListSeq !== listRequestSeqRef.current
+          ) {
             return;
           }
-          applyPoliciesList(list);
+          applyPoliciesList(list, capturedFilter === '');
 
-          const targetId = selectedPolicyIdRef.current ?? list[0]?.id ?? null;
+          const targetId =
+            selectedPolicyIdRef.current && list.some((p) => p.id === selectedPolicyIdRef.current)
+              ? selectedPolicyIdRef.current
+              : list[0]?.id ?? null;
+
           if (targetId) {
+            const capturedDetailSeq = detailRequestSeqRef.current;
             const detail = await client.getPolicy(targetId);
-            if (!cancelled) {
-              applyPolicyDetail(detail);
+            if (
+              cancelled ||
+              !isMountedRef.current ||
+              capturedFilter !== merchantFilterRef.current ||
+              capturedListSeq !== listRequestSeqRef.current ||
+              capturedDetailSeq !== detailRequestSeqRef.current ||
+              targetId !== selectedPolicyIdRef.current
+            ) {
+              return;
             }
+            applyPolicyDetail(detail);
           }
         } catch (err) {
-          if (!cancelled) {
+          if (
+            !cancelled &&
+            isMountedRef.current &&
+            capturedFilter === merchantFilterRef.current &&
+            capturedListSeq === listRequestSeqRef.current
+          ) {
             onErrorRef.current(toProblemDetails(err));
           }
         } finally {
@@ -231,16 +307,38 @@ export function ComplianceConsole({
     };
   }, [hasIndexingVersion, client, applyPoliciesList, applyPolicyDetail]);
 
+  function handleMerchantFilterChange(nextFilter: string) {
+    merchantFilterRef.current = nextFilter;
+    listRequestSeqRef.current++;
+    detailRequestSeqRef.current++;
+    setMerchantFilter(nextFilter);
+  }
+
   async function handleSelectPolicy(policyId: string) {
+    const detailSeq = ++detailRequestSeqRef.current;
+    selectedPolicyIdRef.current = policyId;
     setSelectedPolicyId(policyId);
     setSelectedVersionId(null);
     try {
       const detail = await client.getPolicy(policyId);
+      if (
+        !isMountedRef.current ||
+        detailSeq !== detailRequestSeqRef.current ||
+        selectedPolicyIdRef.current !== policyId
+      ) {
+        return;
+      }
       applyPolicyDetail(detail);
       const nextDefault = pickDefaultVersion(detail);
       setSelectedVersionId(nextDefault?.id ?? null);
     } catch (err) {
-      onError(toProblemDetails(err));
+      if (
+        isMountedRef.current &&
+        detailSeq === detailRequestSeqRef.current &&
+        selectedPolicyIdRef.current === policyId
+      ) {
+        onErrorRef.current(toProblemDetails(err));
+      }
     }
   }
 
@@ -340,7 +438,7 @@ export function ComplianceConsole({
             <select
               aria-label="Filter Policies by Merchant"
               value={merchantFilter}
-              onChange={(event) => setMerchantFilter(event.target.value)}
+              onChange={(event) => handleMerchantFilterChange(event.target.value)}
             >
               <option value="">All merchants</option>
               {knownMerchants.map((merchant) => (

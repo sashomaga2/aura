@@ -2,6 +2,7 @@ import '@testing-library/jest-dom/vitest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { App } from '../../App';
 import { createApiClient, ProblemDetailsError, type AuraApiClient } from '../../api/client';
 import type {
   ActorContext,
@@ -84,6 +85,16 @@ function makeDiff(overrides: Partial<DiffDto> = {}): DiffDto {
     ],
     ...overrides,
   };
+}
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
 }
 
 function createMockClient(overrides: Partial<AuraApiClient> = {}): AuraApiClient {
@@ -618,5 +629,319 @@ describe('AuraMarket AURA-7 Workflows', () => {
         })
       );
     });
+  });
+
+  it('ComplianceConsole_IgnoresStaleDetailResponse_WhenSwitchingPoliciesRapidly', async () => {
+    const user = userEvent.setup();
+
+    const policyA = makePolicy({
+      id: 'pol-a',
+      merchantId: 'm_alpha',
+      versions: [
+        makeVersion({
+          id: 'ver-a',
+          policyId: 'pol-a',
+          state: 'InReview',
+          content: 'Alpha policy body content',
+        }),
+      ],
+    });
+    const policyB = makePolicy({
+      id: 'pol-b',
+      merchantId: 'm_beta',
+      versions: [
+        makeVersion({
+          id: 'ver-b',
+          policyId: 'pol-b',
+          state: 'InReview',
+          content: 'Beta delayed policy body content',
+        }),
+      ],
+    });
+    const policyC = makePolicy({
+      id: 'pol-c',
+      merchantId: 'm_gamma',
+      versions: [
+        makeVersion({
+          id: 'ver-c',
+          policyId: 'pol-c',
+          state: 'InReview',
+          content: 'Gamma fast policy body content',
+        }),
+      ],
+    });
+
+    const deferredB = createDeferred<PolicyDto>();
+    const deferredC = createDeferred<PolicyDto>();
+
+    const getPolicy = vi.fn((policyId: string) => {
+      if (policyId === 'pol-a') return Promise.resolve(policyA);
+      if (policyId === 'pol-b') return deferredB.promise;
+      if (policyId === 'pol-c') return deferredC.promise;
+      return Promise.reject(new Error(`Unexpected policyId ${policyId}`));
+    });
+    const approveVersion = vi.fn().mockResolvedValue(
+      makeVersion({ id: 'ver-c', policyId: 'pol-c', state: 'ApprovedIndexing' })
+    );
+
+    const client = createMockClient({
+      listPolicies: vi.fn().mockResolvedValue([policyA, policyB, policyC]),
+      getPolicy,
+      approveVersion,
+    });
+
+    render(
+      <ComplianceConsole
+        client={client}
+        actorContext={{ role: 'ComplianceOfficer', actor: 'officer.ivanova' }}
+        onError={vi.fn()}
+      />
+    );
+
+    expect(await screen.findByText('Alpha policy body content')).toBeInTheDocument();
+
+    const policyList = screen.getByRole('complementary', { name: /Policies List/i });
+    await user.click(within(policyList).getByRole('button', { name: /m_beta/i }));
+    await user.click(within(policyList).getByRole('button', { name: /m_gamma/i }));
+
+    await act(async () => {
+      deferredC.resolve(policyC);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText('Gamma fast policy body content')).toBeInTheDocument();
+
+    await act(async () => {
+      deferredB.resolve(policyB);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText('Gamma fast policy body content')).toBeInTheDocument();
+    expect(screen.queryByText('Beta delayed policy body content')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /^Approve$/i }));
+    expect(approveVersion).toHaveBeenCalledWith('ver-c', '');
+  });
+
+  it('ComplianceConsole_IgnoresStaleFilterAndPollResponses_WhenMerchantFilterOrSelectionChanges', async () => {
+    const techPolicy = makePolicy({
+      id: 'pol-tech',
+      merchantId: 'm_techzone',
+      versions: [
+        makeVersion({
+          id: 'ver-tech',
+          policyId: 'pol-tech',
+          state: 'ApprovedIndexing',
+          content: 'TechZone indexing policy content',
+        }),
+      ],
+    });
+    const homePolicy = makePolicy({
+      id: 'pol-home',
+      merchantId: 'm_homestyle',
+      versions: [
+        makeVersion({
+          id: 'ver-home',
+          policyId: 'pol-home',
+          state: 'Active',
+          content: 'HomeStyle active policy content',
+        }),
+      ],
+    });
+
+    const deferredTechFilter = createDeferred<PolicyDto[]>();
+    const deferredHomeFilter = createDeferred<PolicyDto[]>();
+    const deferredPoll = createDeferred<PolicyDto[]>();
+
+    let initialUnfilteredDone = false;
+    let pollInFlightUsed = false;
+
+    const listPolicies = vi.fn((merchantId?: string) => {
+      if (!merchantId) {
+        if (!initialUnfilteredDone) {
+          initialUnfilteredDone = true;
+          return Promise.resolve([techPolicy, homePolicy]);
+        }
+        if (!pollInFlightUsed) {
+          pollInFlightUsed = true;
+          return deferredPoll.promise;
+        }
+        return Promise.resolve([techPolicy, homePolicy]);
+      }
+      if (merchantId === 'm_techzone') {
+        return deferredTechFilter.promise;
+      }
+      if (merchantId === 'm_homestyle') {
+        return deferredHomeFilter.promise;
+      }
+      return Promise.resolve([]);
+    });
+
+    const getPolicy = vi.fn((policyId: string) =>
+      Promise.resolve(policyId === 'pol-home' ? homePolicy : techPolicy)
+    );
+
+    const client = createMockClient({ listPolicies, getPolicy });
+
+    render(
+      <ComplianceConsole
+        client={client}
+        actorContext={{ role: 'ComplianceOfficer', actor: 'officer.ivanova' }}
+        onError={vi.fn()}
+      />
+    );
+
+    expect(await screen.findByText('TechZone indexing policy content')).toBeInTheDocument();
+
+    vi.useFakeTimers();
+
+    // Trigger a 1s poll tick while unfiltered so deferredPoll is in flight.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+
+    const filterSelect = screen.getByLabelText(/Filter Policies by Merchant/i);
+    fireEvent.change(filterSelect, { target: { value: 'm_techzone' } });
+    fireEvent.change(filterSelect, { target: { value: 'm_homestyle' } });
+
+    await act(async () => {
+      deferredHomeFilter.resolve([homePolicy]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText('HomeStyle active policy content')).toBeInTheDocument();
+
+    // Late resolution of both the superseded m_techzone filter and the earlier unfiltered poll tick
+    // must NOT overwrite the active m_homestyle view.
+    await act(async () => {
+      deferredTechFilter.resolve([techPolicy]);
+      deferredPoll.resolve([techPolicy, homePolicy]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText('HomeStyle active policy content')).toBeInTheDocument();
+    expect(screen.queryByText('TechZone indexing policy content')).not.toBeInTheDocument();
+    const policyList = screen.getByRole('complementary', { name: /Policies List/i });
+    expect(within(policyList).getByText('Policies (1)')).toBeInTheDocument();
+    expect(within(policyList).queryByText('m_techzone')).not.toBeInTheDocument();
+  });
+
+  it('App_PreservesAllMerchantsAndPoliciesInSupportQueryAndLeakCheckDemo_WhenComplianceConsoleIsFiltered', async () => {
+    const user = userEvent.setup();
+
+    const techPolicy = makePolicy({
+      id: 'pol-tech',
+      merchantId: 'm_techzone',
+      policyType: 'Return',
+      versions: [
+        makeVersion({
+          id: 'ver-tech',
+          policyId: 'pol-tech',
+          state: 'Draft',
+          content: 'TechZone draft return window',
+        }),
+      ],
+    });
+    const homePolicy = makePolicy({
+      id: 'pol-home',
+      merchantId: 'm_homestyle',
+      policyType: 'Return',
+      versions: [
+        makeVersion({
+          id: 'ver-home',
+          policyId: 'pol-home',
+          state: 'Draft',
+          content: 'HomeStyle draft return window',
+        }),
+      ],
+    });
+    const urbanPolicy = makePolicy({
+      id: 'pol-urban',
+      merchantId: 'm_urbanwear',
+      policyType: 'Warranty',
+      versions: [
+        makeVersion({
+          id: 'ver-urban',
+          policyId: 'pol-urban',
+          state: 'Active',
+          content: 'UrbanWear active warranty',
+        }),
+      ],
+    });
+
+    const allPolicies = [techPolicy, homePolicy, urbanPolicy];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === '/health') {
+        return new Response(JSON.stringify({ status: 'ok', database: 'connected' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url === '/api/policies') {
+        return new Response(JSON.stringify(allPolicies), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url === '/api/policies?merchantId=m_techzone') {
+        return new Response(JSON.stringify([techPolicy]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.startsWith('/api/policies/') && url.endsWith('/diff')) {
+        return new Response(JSON.stringify(makeDiff()), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url === '/api/policies/pol-tech') {
+        return new Response(JSON.stringify(techPolicy), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url === '/api/policies/pol-home') {
+        return new Response(JSON.stringify(homePolicy), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url === '/api/policies/pol-urban') {
+        return new Response(JSON.stringify(urbanPolicy), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ title: 'Not found', status: 404 }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/problem+json' },
+      });
+    });
+
+    render(<App />);
+
+    const policyList = screen.getByRole('complementary', { name: /Policies List/i });
+    expect(await within(policyList).findByText('Policies (3)')).toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText(/Filter Policies by Merchant/i), 'm_techzone');
+    expect(await within(policyList).findByText('Policies (1)')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: /Support Query/i }));
+    const supportMerchantSelect = screen.getByLabelText(/Merchant Filter/i);
+    expect(within(supportMerchantSelect).getByRole('option', { name: 'm_techzone' })).toBeInTheDocument();
+    expect(within(supportMerchantSelect).getByRole('option', { name: 'm_homestyle' })).toBeInTheDocument();
+    expect(within(supportMerchantSelect).getByRole('option', { name: 'm_urbanwear' })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: /Leak-Check Demo/i }));
+    const demoPolicySelect = screen.getByLabelText(/Demo Policy/i);
+    expect(within(demoPolicySelect).getByRole('option', { name: /m_techzone · Return/i })).toBeInTheDocument();
+    expect(within(demoPolicySelect).getByRole('option', { name: /m_homestyle · Return/i })).toBeInTheDocument();
   });
 });

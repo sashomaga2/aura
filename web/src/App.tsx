@@ -19,6 +19,15 @@ export function App() {
 
   const actorRef = useRef(actorContext);
   actorRef.current = actorContext;
+  const isMountedRef = useRef(true);
+  const refreshSeqRef = useRef(0);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const client = useMemo(() => createApiClient(() => actorRef.current), []);
 
@@ -43,19 +52,24 @@ export function App() {
   }, [client]);
 
   const refreshPolicies = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     try {
       const list = await client.listPolicies();
-      setPolicies(list);
+      if (isMountedRef.current && seq === refreshSeqRef.current) {
+        setPolicies(list);
+      }
     } catch (err) {
-      setProblem(toProblemDetails(err));
+      if (isMountedRef.current && seq === refreshSeqRef.current) {
+        setProblem(toProblemDetails(err));
+      }
     }
   }, [client]);
 
   useEffect(() => {
-    if (activeTab !== 'compliance' && policies.length === 0) {
+    if (activeTab !== 'compliance') {
       void refreshPolicies();
     }
-  }, [activeTab, policies.length, refreshPolicies]);
+  }, [activeTab, refreshPolicies]);
 
   const merchants = useMemo(() => {
     return Array.from(new Set(policies.map((p) => p.merchantId))).sort();
